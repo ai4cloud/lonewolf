@@ -10,7 +10,7 @@ regime:
   index_ma_period: 20
   offense:
     min_limit_up_down_ratio: 2.0
-    min_turnover_billion: 900.0           # 全 A 日成交额阈值（亿元）
+    min_turnover_billion: 900.0           # 全 A 日成交额阈值（十亿元），900 对应 9000 亿元
     min_turnover_ratio_20d: 0.95          # 相对 20 日均额比
     min_seal_rate: 0.65                   # 同花顺涨停封板率
     reference_single_position_pct: 20     # 仅作个人配置参考展示
@@ -20,7 +20,7 @@ regime:
     reference_total_position_pct: 50
   defense:
     max_limit_up_down_ratio: 0.8
-    max_turnover_billion: 650.0  # 仅低成交提示，不独立触发防守
+    max_turnover_billion: 650.0  # 单位为十亿元，650 对应 6500 亿元，仅提示低成交，不独立触发防守
     max_seal_rate: 0.50
     reference_single_position_pct: 10
     reference_total_position_pct: 30

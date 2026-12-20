@@ -3,6 +3,7 @@
 import json
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 
 from sqlmodel import select
 
@@ -233,7 +234,10 @@ def compare(session, run, events, config, gaps, market, risks, source):
         for r in market["wb_macro_series"]
         if r["trade_date"] <= day
     }
-    background = f"{day} {source} · {breadth['regime']} · 沪深300 {breadth['index_close']} / MA20 {breadth['index_ma']} · 全A成交 {breadth['turnover_billion']} 亿元 · 均额比 {breadth['turnover_ratio']} · 封板率 {breadth['seal_rate']} · 涨跌停比 {breadth['limit_ratio']} · 宏观背景 {dump(macro)}"
+    # 1 billion CNY = 10 亿元. Keep the comparison and persisted values in billions.
+    turnover_yi = Decimal(str(breadth["turnover_billion"])).scaleb(1)
+    hint = "（低成交提示）" if breadth["low_turnover"] else ""
+    background = f"{day} {source} · {breadth['regime']} · 沪深300 {breadth['index_close']} / MA20 {breadth['index_ma']} · 全A成交 {turnover_yi:f} 亿元{hint} · 均额比 {breadth['turnover_ratio']} · 封板率 {breadth['seal_rate']} · 涨跌停比 {breadth['limit_ratio']} · 宏观背景 {dump(macro)}"
     reason = (
         "无通过来源核验和排雷的精研事件" if not items else "技术规则拦截或展示名额为零"
     )

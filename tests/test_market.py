@@ -216,6 +216,29 @@ def test_m1b04_regime(index, changes, expected):
     assert result["regime"] == expected
 
 
+@pytest.mark.parametrize(
+    "amount,display,low,regime",
+    [
+        (650, "6500", True, "NEUTRAL"),
+        (650.001, "6500.01", False, "NEUTRAL"),
+        (900, "9000", False, "OFFENSE"),
+    ],
+)
+def test_m1b04_turnover_units(data, amount, display, low, regime):
+    raw = market(DAY, n=25)
+    raw["breadth"].update(turnover_billion=amount, avg20=900)
+    run = close(inputs(raw))
+    stored = read_market(data, [])["wb_market_breadth_daily"][0]
+    assert stored["turnover_billion"] == amount
+    assert stored["turnover_ratio"] == amount / 900
+    assert stored["low_turnover"] is low
+    assert stored["regime"] == regime
+    assert json.loads(rows(Snapshot)[0].inputs)["breadth"] == stored
+    for report in (run.brief, run.html):
+        assert f"全A成交 {display} 亿元" in report
+        assert ("低成交提示" in report) is low
+
+
 def test_m1b09_freeze_and_rank(data):
     raw = market(DAY, tuple(f"{i:06}" for i in range(1, 9)), n=990)
     for b in raw["bars"]:
