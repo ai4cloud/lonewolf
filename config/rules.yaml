@@ -24,6 +24,7 @@ regime:
 
 # Layer 2: 硬催化事件与底线排雷
 event_filter:
+  base_scores: {hard: 95, other: 30, negative: 50}  # M1a 模拟初筛与故障兜底分值
   allowed_categories:
     - earnings_surprise                   # 业绩预告/快报超预期
     - price_hike                          # 核心产品涨价周期
