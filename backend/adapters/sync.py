@@ -13,7 +13,7 @@ def instant(value):
     return dt.astimezone(UTC)
 
 
-def collect(session, settings, ports, now, ingest):
+def collect(session, settings, ports, now, ingest, skew_seconds):
     group = settings.group
     cp = session.get(Checkpoint, group) or Checkpoint(group_id=group)
     session.add(cp)
@@ -54,10 +54,10 @@ def collect(session, settings, ports, now, ingest):
             page = response.get("resp_data", response)["topics"]
             if not isinstance(page, list):
                 raise ValueError
-            rows = [(instant(t["create_time"]), t) for t in page if not t.get("sticky")]
+            rows = [(instant(t["create_time"]), t) for t in page]
             for stamp, topic in rows:
                 if (
-                    stamp > now
+                    stamp > now + timedelta(seconds=skew_seconds)
                     or not isinstance(topic.get("topic_id"), str)
                     or not topic["topic_id"]
                 ):
@@ -82,6 +82,7 @@ def collect(session, settings, ports, now, ingest):
                 change = ingest(t)
                 cp.new_topics_count += change == "new"
                 cp.revisions += change == "revision"
+        rows = [(stamp, t) for stamp, t in rows if not t.get("sticky")]
         if (rows and rows[-1][0] <= floor) or (not page and not old):
             cp.continuous_watermark_time = cp.upper
             cp.resume_cursor = cp.lower = cp.upper = None

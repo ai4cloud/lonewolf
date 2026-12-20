@@ -74,9 +74,22 @@ def main():
     batch = cmds.add_parser("run")
     batch.add_argument("--session", choices=["morning", "close"], default="close")
     batch.add_argument("--version", type=int, default=1)
+    cmds.add_parser("m1b-demo")
     cmds.add_parser("feedback")
     cmds.add_parser("stats").add_argument("--run-id")
     args = parser.parse_args()
+    if args.action == "m1b-demo":
+        from backend.demo import demo
+
+        try:
+            run = demo()
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(run.brief)
+        if not json.loads(run.coverage_json)["market_ready"]:
+            parser.error("行情依赖未就绪，已保留事件摘要")
+        print(Data().path(f"reports/{run.run_id}.html"))
+        return
     if args.action == "run":
         run = execute(session_type=args.session, report_version=args.version)
         print(Data().path(f"reports/{run.run_id}.html"))

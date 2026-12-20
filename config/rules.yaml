@@ -1,7 +1,7 @@
 # LoneWolf 唯一生效版本规则集（Single Source of Truth）
 # 每次 L1 / L3 进化提案经人工批准合并后递增 version 并保留快照，历史批次按引用版本回放。
 
-version: "2.0.0"
+version: "2.1.1"
 updated_at: "2026-12-20"
 
 # Layer 1: 市场温度计（首版精简为 3 项无歧义硬指标，低频宏观仅作背景展示）
@@ -9,7 +9,8 @@ regime:
   benchmark_index: "000300.SH"            # 沪深 300 基准趋势
   index_ma_period: 20
   offense:
-    min_turnover_billion: 900.0           # 全 A 日成交额阈值（亿元）
+    min_limit_up_down_ratio: 2.0
+    min_turnover_billion: 900.0           # 全 A 日成交额阈值（十亿元），900 对应 9000 亿元
     min_turnover_ratio_20d: 0.95          # 相对 20 日均额比
     min_seal_rate: 0.65                   # 同花顺涨停封板率
     reference_single_position_pct: 20     # 仅作个人配置参考展示
@@ -18,13 +19,16 @@ regime:
     reference_single_position_pct: 15
     reference_total_position_pct: 50
   defense:
+    max_limit_up_down_ratio: 0.8
+    max_turnover_billion: 650.0  # 单位为十亿元，650 对应 6500 亿元，仅提示低成交，不独立触发防守
     max_seal_rate: 0.50
     reference_single_position_pct: 10
     reference_total_position_pct: 30
 
 # Layer 2: 硬催化事件与底线排雷
 event_filter:
-  base_scores: {hard: 95, other: 30, negative: 50}  # M1a 模拟初筛与故障兜底分值
+  risk_window_days: 30
+  fallback_base_scores: {hard: 95, other: 30, negative: 50}  # M1a 模拟初筛与故障兜底分值
   allowed_categories:
     - earnings_surprise                   # 业绩预告/快报超预期
     - price_hike                          # 核心产品涨价周期
@@ -50,6 +54,9 @@ event_filter:
 
 # Layer 3: 常规技术面守门员 + MA888 五态状态机
 technical_gate:
+  gain_period: 10
+  short_period: 5
+  atr_period: 14
   ma20_period: 20
   require_above_ma20_or_support: true
   max_pre_event_gain_10d_pct:
@@ -65,12 +72,14 @@ technical_gate:
 
   # MA888 五态状态机（基于前复权有效 K 线根数，比较采用未四舍五入原值）
   ma888_setup:
+    lower_shadow_body_ratio: 2.0
+    lower_shadow_min_range_ratio: 0.5     # 收阴或十字星时下影至少占全天振幅的一半
     enabled: true                         # 正式组 A 开启；对照组 B 同步关闭本模块并行落库
     period: 888                           # 上市不足 888 根有效 K 线标 INSUFFICIENT_HISTORY 降级
     bypass_only_ma20_trend: true          # 仅豁免 MA20 趋势项，不豁免防追高/派发/基本面排雷
     # 状态 1：单日跌破后收复（点刹）——按持续时间判定，不限制前一日跌破深度
     instant_bounce_max_below_days: 1
-    instant_bounce_touch_tol_pct: 1.0     # 日内触碰容差 <= MA888 * 1.01
+    instant_bounce_touch_tol_pct: 1.0     # 前期最高收盘严格高于触碰带上沿，当日最低价触及带内
     instant_bounce_prior_above_lookback: 5
     # 状态 2：长期贴线蓄势 + 催化突破（前 90 根窗口判断、当日触发，第 978 根有效 K 线起算）
     base_lookback_days: 90
@@ -90,6 +99,25 @@ technical_gate:
       base_breakout: 18
       approaching: 10
       shallow_break: 4
+
+sync:
+  clock_skew_seconds: 60
+
+market:
+  history_years: 10
+  min_coverage_ratio: 1.0
+  rate_retries: 3
+  backoff_seconds: 1.0
+  risk_interval_seconds: 1.2
+  risk_pages: 4
+  close_start: "17:30"
+  morning_start: "08:30"
+  open_time: "09:30"
+
+ledger:
+  horizons: [1, 3, 5, 10, 20]
+  take_profit_pct: 10
+  stop_loss_pct: 5
 
 # L1 信源初始权重（唯一生效源；M3 经人工审批后更新本段）
 source_weights:

@@ -1,0 +1,2 @@
+# Dedicated interpreter used by backend/adapters/duck_worker.py.
+duckdb==1.2.1

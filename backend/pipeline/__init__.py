@@ -1,5 +1,6 @@
 import json
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, text
@@ -8,6 +9,7 @@ from sqlmodel import Session, select
 from backend.adapters.model import Meter
 from backend.adapters.ports import Ports, Settings
 from backend.adapters.sync import collect
+from backend.pipeline.batch import finish, recover, start
 from backend.pipeline.enrich import Intake
 from backend.pipeline.events import process
 from backend.pipeline.report import DISCLAIMER, render
@@ -23,7 +25,14 @@ def report_files(data, run):
 
 
 def execute(
-    *, now=None, settings=None, ports=None, session_type="close", report_version=1
+    *,
+    now=None,
+    settings=None,
+    ports=None,
+    session_type="close",
+    report_version=1,
+    technical=False,
+    run_date=None,
 ):
     settings = settings or Settings.environment()
     ports = ports or Ports()
@@ -32,10 +41,24 @@ def execute(
     if not now.tzinfo or report_version < 1 or session_type not in ("close", "morning"):
         raise ValueError("批次参数无效")
     now = now.astimezone(tz)
-    day = now.date().isoformat()
+    day = run_date or now.date().isoformat()
+    config = rules()
+    if technical:
+        if date.fromisoformat(day).isoformat() != day:
+            raise ValueError("运行日期无效")
+        if (
+            day > now.date().isoformat()
+            or now.isoformat() < day + "T" + config["market"][session_type + "_start"]
+        ):
+            raise ValueError("批次尚未到启动时间")
+    elif run_date:
+        raise ValueError("仅技术批次接受补跑日期")
     private = settings.private()
     data = Data()
-    with Session(data.engine, expire_on_commit=False) as session:
+    with (
+        Session(data.engine, expire_on_commit=False) as session,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
         session.exec(text("BEGIN IMMEDIATE"))
         prior = session.exec(
             select(Run).where(
@@ -47,7 +70,11 @@ def execute(
         if prior:
             report_files(data, prior)
             return prior
-        config = rules()
+        jobs = (
+            start(pool, session, ports, day, config)
+            if technical and session_type == "close"
+            else None
+        )
         run = Run(
             run_date=day,
             session_type=session_type,
@@ -63,7 +90,14 @@ def execute(
             run.notification = "REJECTED"
         meter = Meter(session, run, settings.budget)
         intake = Intake(session, data, ports, now, settings.group, gaps)
-        cp = collect(session, settings, ports, now, intake.ingest)
+        cp = collect(
+            session,
+            settings,
+            ports,
+            now,
+            intake.ingest,
+            config["sync"]["clock_skew_seconds"],
+        )
         if cp.gap_note:
             gaps.append("星球缺页 " + cp.gap_note)
         intake.inbox()
@@ -78,20 +112,45 @@ def execute(
         events, coverage = process(
             session, intake.inputs, run, config, settings, ports, meter, now, gaps
         )
+        if jobs and report_version > 1:
+            recover(session, run, events)
+        if technical and session_type == "morning":
+            if not any(
+                e.event_direction == "NEGATIVE_UPDATE" or e.status == "RESEARCHED"
+                for e in events
+            ):
+                return None
+            if (
+                now.strftime("%H:%M") >= config["market"]["open_time"]
+                or now.date().isoformat() > day
+            ):
+                gaps.append("MISSED_OPEN 错过开盘，不计开盘成交")
+        report = (
+            finish(data, session, run, events, config, gaps, jobs)
+            if technical
+            else None
+        )
         run.coverage_json = dump(
             dict(
                 announcements=coverage,
+                market_ready=("background" in report) if jobs else None,
                 checkpoint=cp.model_dump(),
                 inputs=len(intake.inputs),
             )
         )
         run.gaps_json = dump(gaps)
-        render(session, run, events, cp, gaps, config["event_filter"])
+        render(session, run, events, cp, gaps, config["event_filter"], report)
         session.commit()
         report_files(data, run)
         if private:
             # Only send an allowlisted local-summary simulation. No article strings.
             brief = "① 反证 ② 事件精选 ③ 技术拦截 M1b 启用 ④ 待核"
+            if technical:
+                brief = (
+                    "① 反证 ② 今日精选 "
+                    + str(len(report["picks"]))
+                    + " 只 ③ 技术拦截 ④ 待核"
+                )
             try:
                 ports.notify(
                     settings.channel,

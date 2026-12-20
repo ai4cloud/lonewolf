@@ -49,7 +49,7 @@ def keywords(text, rule, ticker=""):
         obj = re.search(r"([甲乙丙丁戊己庚辛壬癸]|[A-Za-z0-9]+)(?:项目|产品)", text)
     if not obj:
         obj = re.search(r"(?:中标|取消|撤回|终止|延期)([甲乙丙丁戊己庚辛壬癸])", text)
-    base = rule["base_scores"][
+    base = rule["fallback_base_scores"][
         "negative" if negative else "other" if category == "other" else "hard"
     ]
     return dict(
@@ -90,7 +90,7 @@ def score(base, tags, source, weights):
         base_score=base,
         tag_multiplier=mult,
         broker_override=broker,
-        signal_score=min(100, round(base * mult * broker, 2)),
+        signal_score=min(100, base * mult * broker),
     )
 
 
@@ -232,7 +232,12 @@ def filings(session, run, signals, watch, settings, ports, rule, now, gaps):
                             result,
                             [ref],
                             a.published_at,
-                            dict(signal_score=result.base_score),
+                            dict(
+                                base_score=result.base_score,
+                                signal_score=result.base_score,
+                                broker_override=1,
+                                tag_multiplier=1,
+                            ),
                         )
                     )
         except Exception:
@@ -269,7 +274,14 @@ def build(session, run, group, watch, rule):
     score = max(i.score for i in group)
     blocked = first.tag in ("RUMOR_ONLY", "BACKGROUND", "SUPPLY_CHAIN_REF")
     refs = [
-        dict(r, source=i.source, tag=i.tag, published_at=i.date, unread=i.unread)
+        dict(
+            r,
+            breakdown=i.breakdown,
+            source=i.source,
+            tag=i.tag,
+            published_at=i.date,
+            unread=i.unread,
+        )
         for i in group
         for r in i.refs
     ]
@@ -315,7 +327,9 @@ def build(session, run, group, watch, rule):
         }
     )
     reliable = {
-        r["source"] for r in refs if r["source"] in sources and r["tag"] == "NORMAL"
+        r["source"].split("::")[0].removesuffix("证券")
+        for r in refs
+        if r["source"] in sources and r["tag"] == "NORMAL"
     }
     unknown = any(r["tag"] == "UNVERIFIED_SOURCE" for r in refs)
     official = any(r.get("official") for r in refs)
@@ -335,7 +349,7 @@ def build(session, run, group, watch, rule):
         level = "VERIFIED_FILING"
     elif pending:
         level = "PENDING"
-    elif not blocked and (len(reliable) >= 2 or (reliable and unknown)):
+    elif not blocked and len(reliable) >= 2:
         level = "CROSS_VERIFIED"
     else:
         level = "UNVERIFIED"

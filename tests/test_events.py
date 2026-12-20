@@ -165,7 +165,7 @@ def test_tc05_cluster_score_and_parent():
         rows(Filing)
     ) == 1
     assert a.cluster_key != b.cluster_key and negative.parent_event_id == b.event_id
-    assert run.rules_version == rules()["version"] == "2.0.0"
+    assert run.rules_version == rules()["version"] == "2.1.1"
     assert all(
         set(json.loads(d.scores_json))
         == {"base_score", "broker_override", "tag_multiplier", "signal_score"}
