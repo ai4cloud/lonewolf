@@ -43,7 +43,7 @@ git diff --check
 先用全新空数据根生成 30 组带正反例、反馈和冻结候选的合成记录。此夹具用于提案验收。要演示 K 线，可在另一个新目录运行 M2 的 `lonewolf m1b-demo`，样本不足时只能诊断。
 
 ```sh
-test ! -e "$LONEWOLF_DATA_DIR" && PYTHONPATH=tests python -c 'from test_m3 import seed; from backend.store import Data; seed(Data())'
+lonewolf m3-demo
 lonewolf diagnose
 lonewolf propose L1 --source '模拟证券::合成团队'
 lonewolf propose L2

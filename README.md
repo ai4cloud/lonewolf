@@ -2,6 +2,28 @@
 
 > **当前状态**　[M1a 离线阅读与证据报告](./docs/M1A_OFFLINE.md)、[M1b 离线行情、A/B 对照与观察账本](./docs/M1B_OFFLINE.md)、[M2 本地 Web 工作台、持仓体检与恢复](./docs/M2_OFFLINE.md) 和 [M3 进化诊断、人工审批与只读 MCP](./docs/M3_OFFLINE.md) 已提供合成演示和自动化验收。真实数据接口、模型、通知、阅读效果与收益均未验证。
 
+## 快速开始（macOS / Linux）
+
+先装好 [uv](https://docs.astral.sh/uv/getting-started/installation/) 和 [Node.js（含 npm）](https://nodejs.org/zh-cn/download)。已有 Homebrew 可运行 `brew install uv`，已有 nvm 可运行 `nvm install 24`。推荐 Node.js 24 或更新版本，也支持 20 系列的 20.19+ 和 22 系列的 22.13+。
+
+在项目文件夹打开终端，运行一条命令即可试用。
+
+```sh
+./scripts/try.sh
+```
+
+首次准备会按锁文件下载公开依赖，必要时由 uv 准备 Python 3.12。等浏览器打开，先看「今日作战室」的 2026-12-18 合成批次，点股票代码看 K 线。没弹窗时打开终端显示的地址，通常是 `http://127.0.0.1:8765/`。端口占用会自动顺延。按 **Ctrl+C** 停止。
+
+- `./scripts/try.sh --m3` 打开独立的 30 组合成样本，在「进化诊断」中生成提案、人工审批或回滚。
+- `./scripts/try.sh --reset` 重建默认 M1b 演示。重建 M3 用 `./scripts/try.sh --m3 --reset`。**当前模式的反馈、持仓与审批等修改会清空**，另一模式和共用依赖、构建缓存保留。平时直接重跑就能接着用。
+- `./scripts/try.sh --no-open` 只显示地址，`./scripts/try.sh --port 9000` 从 9000 开始找可用端口。参数可组合，用 `./scripts/try.sh --help` 查看帮助。
+
+工作台始终离线模拟，只监听 `127.0.0.1`，不采集真实数据、不调用外部模型、不发通知、不下单。试用文件保存在 `~/.local/share/lonewolf-try`。请用个人专属的非同步目录，不放私人文件。可将 `LONEWOLF_TRY_HOME` 设为仓库、网盘和符号链接之外的全新绝对路径，macOS 临时目录用 `/private/tmp`。
+
+需要连依赖准备也离线时，先备好 Python 3.12 和匹配本机的公开依赖缓存，再运行 `LONEWOLF_TRY_OFFLINE=1 ./scripts/try.sh`。可用 `UV_CACHE_DIR` 和 `npm_config_cache` 指向两个独立的外部物理缓存目录。
+
+手动复现请看 [M1a 阅读](./docs/M1A_OFFLINE.md)、[M1b 行情](./docs/M1B_OFFLINE.md)、[M2 工作台](./docs/M2_OFFLINE.md) 和 [M3 诊断](./docs/M3_OFFLINE.md)。
+
 ## 项目定位
 
 面向个人投资者的**本地优先（Local-First）A 股波段事件驱动分析、筛选与复盘进化工作台**：

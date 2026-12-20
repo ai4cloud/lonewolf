@@ -75,6 +75,7 @@ def main():
     batch.add_argument("--session", choices=["morning", "close"], default="close")
     batch.add_argument("--version", type=int, default=1)
     cmds.add_parser("m1b-demo")
+    cmds.add_parser("m3-demo")
     cmds.add_parser("feedback")
     cmds.add_parser("stats").add_argument("--run-id")
     web = cmds.add_parser("web")
@@ -141,8 +142,16 @@ def main():
 
                 if not 1 <= args.port <= 65535:
                     raise ValueError
+                # The launcher verifies this per-process nonce on GET /.
+                nonce = os.environ.get("LONEWOLF_TRY_NONCE", "")
+                headers = (
+                    [("x-lonewolf-try", nonce)]
+                    if len(nonce) == 32 and nonce.isascii() and nonce.isalnum()
+                    else []
+                )
                 uvicorn.run(
                     create_app(),
+                    headers=headers,
                     host=args.host,
                     port=args.port,
                     proxy_headers=False,
@@ -162,10 +171,14 @@ def main():
         except Exception:
             parser.error("本地操作失败，请检查离线依赖、路径和完整性")
         return
-    if args.action == "m1b-demo":
-        from backend.demo import demo
+    if args.action in ("m1b-demo", "m3-demo"):
+        from backend.demo import demo, m3_demo
 
         try:
+            if args.action == "m3-demo":
+                m3_demo()
+                print("已生成 30 组离线合成样本，提案须手动审批")
+                return
             run = demo()
         except ValueError as exc:
             parser.error(str(exc))
