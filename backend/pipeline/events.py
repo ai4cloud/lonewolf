@@ -13,6 +13,7 @@ from sqlmodel import select
 from backend.adapters.model import Research, Screen, Strict, simulated_research
 from backend.adapters.sync import instant
 from backend.pipeline.enrich import PENDING
+from backend.positions import portfolio
 from backend.store import Decision, Event, Filing, SourceProfile, Watch, dump
 
 
@@ -439,6 +440,11 @@ def research(event, meter, ports, rule):
 def process(session, inputs, run, rules, settings, ports, meter, now, gaps):
     rule = rules["event_filter"]
     watch = set(session.exec(select(Watch.ticker)).all())
+    watch.update(
+        p["ticker"]
+        for p in portfolio(session, run.run_date)["positions"]
+        if p["quantity"]
+    )
     signals = screen_topics(session, inputs, run, rules, ports, meter, gaps)
     coverage = filings(session, run, signals, watch, settings, ports, rule, now, gaps)
     pairs = []

@@ -25,23 +25,43 @@ def uid():
     return uuid4().hex
 
 
+def safe_path(path):
+    path = Path(path)
+    if (
+        not path.is_absolute()
+        or ".." in path.parts
+        or path in (Path.home(), Path("/"))
+        or path.is_relative_to(PROJECT)
+    ):
+        raise ValueError("需要独立绝对路径")
+    for p in reversed((path, *path.parents)):
+        if (
+            p.is_symlink()
+            or "synologydrive" in p.name.casefold()
+            or p.name.casefold() == ".git"
+            or (p / ".git").exists()
+            or (
+                (p / "HEAD").is_file()
+                and (p / "objects").is_dir()
+                and (p / "refs").is_dir()
+            )
+            or (p / ".git").is_symlink()
+        ):
+            raise ValueError("禁止链接、同步区或仓库")
+        if (
+            p.exists()
+            and not p.is_dir()
+            and (not p.is_file() or p.stat().st_nlink != 1)
+        ):
+            raise ValueError("禁止特殊文件")
+    return path
+
+
 class Data:
     def __init__(self):
-        root = Path(
-            os.getenv("LONEWOLF_DATA_DIR", "~/.local/share/lonewolf")
-        ).expanduser()
-        if not root.is_absolute() or ".." in root.parts or root.is_symlink():
-            raise ValueError("需要独立绝对路径")
-        self.root = root.resolve()
-        for path in (root, self.root):
-            if (
-                any("synologydrive" in s.casefold() for s in path.parts)
-                or path.is_relative_to(PROJECT)
-                or path == Path.home()
-                or path == Path("/")
-                or any((p / ".git").exists() for p in (path, *path.parents))
-            ):
-                raise ValueError("禁止使用同步区或仓库")
+        self.root = safe_path(
+            Path(os.getenv("LONEWOLF_DATA_DIR", "~/.local/share/lonewolf")).expanduser()
+        )
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         for directory in ("inbox", "cache", "memory/supply_chains", "reports"):
             self.path(directory).mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -59,6 +79,20 @@ class Data:
 
         SQLModel.metadata.create_all(self.engine)
         with self.engine.begin() as conn:
+            # create_all leaves pre-fingerprint Health tables untouched. A NULL
+            # fingerprint forces a refresh on first use, including restored backups.
+            def needs_upgrade():
+                return not any(
+                    row[1] == "input_fingerprint"
+                    for row in conn.exec_driver_sql("pragma table_info(health)")
+                )
+
+            if needs_upgrade():
+                conn.exec_driver_sql("begin immediate")
+                if needs_upgrade():
+                    conn.exec_driver_sql(
+                        "alter table health add column input_fingerprint varchar"
+                    )
             for operation in ("update", "delete"):
                 conn.exec_driver_sql(f"""create trigger if not exists freeze_snapshot_{operation}
                     before {operation} on snapshot begin
@@ -66,22 +100,9 @@ class Data:
 
     def path(self, relative):
         p = self.root / relative
-        if (
-            ".." in p.parts
-            or not p.is_relative_to(self.root)
-            or not p.resolve().is_relative_to(self.root)
-        ):
+        if not p.is_relative_to(self.root):
             raise ValueError("非法路径")
-        for item in (p, *p.parents):
-            if item == self.root:
-                break
-            if item.is_symlink() or (
-                item.exists()
-                and not item.is_dir()
-                and (not item.is_file() or item.stat().st_nlink != 1)
-            ):
-                raise ValueError("禁止链接或特殊文件")
-        return p
+        return safe_path(p)
 
 
 class Run(SQLModel, table=True):
@@ -313,3 +334,21 @@ class SourceProfile(SQLModel, table=True):
     source_key: str = Field(primary_key=True)
     total_topics: int = 0
     hard_catalyst_hits: int = 0
+
+
+class Trade(SQLModel, table=True):
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: int | None = Field(default=None, primary_key=True)
+    day: str
+    ticker: str
+    action: str
+    quantity: int
+    price: str
+    fee: str
+    event_id: str | None = Field(default=None, foreign_key="extracted_events.event_id")
+
+
+class Health(SQLModel, table=True):
+    run_id: str = Field(primary_key=True, foreign_key="pipeline_runs.run_id")
+    result: str
+    input_fingerprint: str | None = None

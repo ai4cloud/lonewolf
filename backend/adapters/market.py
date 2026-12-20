@@ -203,6 +203,11 @@ def thermometer(day, indices, values, rule):
             or any(type(count) is not int or count < 0 for count in (up, down))
         ):
             raise ValueError
+        ratio = up / down if down else None
+        if max(up, down) > 2**63 - 1 or (
+            ratio is not None and not math.isfinite(ratio)
+        ):
+            raise ValueError
         turnover_ratio = Decimal(str(amount)) / Decimal(str(avg))
         if not math.isfinite(float(turnover_ratio)):
             raise ValueError
@@ -211,7 +216,6 @@ def thermometer(day, indices, values, rule):
     off, defense = rule["offense"], rule["defense"]
     # Both zero-denominator cases store NULL. Only a positive numerator
     # satisfies the offensive ratio threshold when there are no limit-downs.
-    ratio = up / down if down else None
     weak_ratio = ratio is not None and ratio <= defense["max_limit_up_down_ratio"]
     strong_ratio = up > 0 if ratio is None else ratio >= off["min_limit_up_down_ratio"]
     if (close < ma and seal <= defense["max_seal_rate"]) or weak_ratio:
