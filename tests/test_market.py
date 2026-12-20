@@ -10,6 +10,7 @@ from backend.adapters.ports import Ports, Settings
 from backend.demo import DAY, bar, market, risk
 from backend.pipeline import execute
 from backend.pipeline.report import DISCLAIMER
+from backend.pipeline.technical import shape
 from backend.store import Event, Observation, Snapshot, SourceDay, rules
 
 CLOCK = datetime.fromisoformat(DAY + "T17:30:00+08:00")
@@ -294,6 +295,8 @@ def test_m1b09_freeze_and_rank(data):
 def test_m1b09_zero_and_risk_before_bounce():
     raw = market(DAY, n=900)
     raw["bars"][898].update(close=90, low=89)
+    raw["bars"][899]["open"] = 101
+    assert shape(raw["bars"][:900], CFG["technical_gate"])[0] == "MA888_INSTANT_BOUNCE"
     ports = inputs(raw)
     ports.risk_page.side_effect = lambda s, e, i: (
         {"000001": risk() | dict(st="*ST")} if i == 1 else {}
@@ -321,6 +324,9 @@ def test_m1b07_ab_bypass_live():
         else:
             price = 90 if i >= 1820 else 100
         b.update(bar(b["trade_date"], b["ticker"], price))
+    # The default bar opens at its close. A doji cannot reclaim the line.
+    assert shape(raw["bars"][:920], CFG["technical_gate"])[0] == "MA888_APPROACHING"
+    raw["bars"][919]["open"] = 101
     run = close(inputs(raw))
     picked = {(x.arm, x.ticker) for x in rows(Observation) if x.pool == "PICK"}
     assert picked == {("A", "000001"), ("B", "000002")}

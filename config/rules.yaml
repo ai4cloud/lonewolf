@@ -1,7 +1,7 @@
 # LoneWolf 唯一生效版本规则集（Single Source of Truth）
 # 每次 L1 / L3 进化提案经人工批准合并后递增 version 并保留快照，历史批次按引用版本回放。
 
-version: "2.1.0"
+version: "2.1.1"
 updated_at: "2026-12-20"
 
 # Layer 1: 市场温度计（首版精简为 3 项无歧义硬指标，低频宏观仅作背景展示）
@@ -73,12 +73,13 @@ technical_gate:
   # MA888 五态状态机（基于前复权有效 K 线根数，比较采用未四舍五入原值）
   ma888_setup:
     lower_shadow_body_ratio: 2.0
+    lower_shadow_min_range_ratio: 0.5     # 收阴或十字星时下影至少占全天振幅的一半
     enabled: true                         # 正式组 A 开启；对照组 B 同步关闭本模块并行落库
     period: 888                           # 上市不足 888 根有效 K 线标 INSUFFICIENT_HISTORY 降级
     bypass_only_ma20_trend: true          # 仅豁免 MA20 趋势项，不豁免防追高/派发/基本面排雷
     # 状态 1：单日跌破后收复（点刹）——按持续时间判定，不限制前一日跌破深度
     instant_bounce_max_below_days: 1
-    instant_bounce_touch_tol_pct: 1.0     # 日内触碰容差 <= MA888 * 1.01
+    instant_bounce_touch_tol_pct: 1.0     # 前期最高收盘严格高于触碰带上沿，当日最低价触及带内
     instant_bounce_prior_above_lookback: 5
     # 状态 2：长期贴线蓄势 + 催化突破（前 90 根窗口判断、当日触发，第 978 根有效 K 线起算）
     base_lookback_days: 90

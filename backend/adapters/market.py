@@ -172,14 +172,20 @@ def fetch(ports, day, cfg, limited):
         return None, limited, "备源不可用"
 
 
+def _finite_number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
 def thermometer(day, indices, values, rule):
     n = rule["index_ma_period"]
     benchmark = [x for x in indices if x["ticker"] == rule["benchmark_index"]][-n:]
     try:
         if len(benchmark) < n or benchmark[-1]["trade_date"] != day:
             raise ValueError
-        close = benchmark[-1]["close"]
-        ma = float(sum(Decimal(str(x["close"])) for x in benchmark) / n)
+        if any(not _finite_number(x["close"]) or x["close"] <= 0 for x in benchmark):
+            raise ValueError
+        close = Decimal(str(benchmark[-1]["close"]))
+        ma = sum(Decimal(str(x["close"])) for x in benchmark) / n
         amount, avg, seal, up, down = [
             values[k]
             for k in (
@@ -191,31 +197,31 @@ def thermometer(day, indices, values, rule):
             )
         ]
         if (
-            not all(
-                type(x) in (int, float) and math.isfinite(x)
-                for x in [amount, avg, seal, up, down]
-            )
-            or min(avg, amount, down) <= 0
-            or up < 0
+            not all(_finite_number(x) for x in (amount, avg, seal))
+            or min(avg, amount) <= 0
             or not 0 <= seal <= 1
-            or type(up) is not int
-            or type(down) is not int
+            or any(type(count) is not int or count < 0 for count in (up, down))
         ):
             raise ValueError
-    except (TypeError, KeyError, ValueError):
+        turnover_ratio = Decimal(str(amount)) / Decimal(str(avg))
+        if not math.isfinite(float(turnover_ratio)):
+            raise ValueError
+    except (TypeError, KeyError, ValueError, OverflowError):
         raise Gap("温度计核心字段缺失或异常") from None
     off, defense = rule["offense"], rule["defense"]
-    ratio = up / down
-    if (close < ma and seal <= defense["max_seal_rate"]) or ratio <= defense[
-        "max_limit_up_down_ratio"
-    ]:
+    # Both zero-denominator cases store NULL. Only a positive numerator
+    # satisfies the offensive ratio threshold when there are no limit-downs.
+    ratio = up / down if down else None
+    weak_ratio = ratio is not None and ratio <= defense["max_limit_up_down_ratio"]
+    strong_ratio = up > 0 if ratio is None else ratio >= off["min_limit_up_down_ratio"]
+    if (close < ma and seal <= defense["max_seal_rate"]) or weak_ratio:
         regime = "DEFENSE"
     elif (
         close >= ma
         and amount >= off["min_turnover_billion"]
-        and amount / avg >= off["min_turnover_ratio_20d"]
+        and turnover_ratio >= Decimal(str(off["min_turnover_ratio_20d"]))
         and seal >= off["min_seal_rate"]
-        and ratio >= off["min_limit_up_down_ratio"]
+        and strong_ratio
     ):
         regime = "OFFENSE"
     else:
@@ -224,13 +230,13 @@ def thermometer(day, indices, values, rule):
         trade_date=day,
         ticker=rule["benchmark_index"],
         turnover_billion=amount,
-        turnover_ratio=amount / avg,
+        turnover_ratio=float(turnover_ratio),
         seal_rate=seal,
         limit_up=up,
         limit_down=down,
         limit_ratio=ratio,
-        index_close=close,
-        index_ma=ma,
+        index_close=float(close),
+        index_ma=float(ma),
         regime=regime,
         low_turnover=amount <= defense["max_turnover_billion"],
     )
@@ -284,7 +290,7 @@ def normalize(raw, day, config):
                 or (t, d) in seen
                 or not t.replace(".", "").isalnum()
                 or any(
-                    not math.isfinite(x[k]) or (k != "value" and x[k] <= 0)
+                    not _finite_number(x[k]) or (k != "value" and x[k] <= 0)
                     for k in fields
                 )
             ):
@@ -298,7 +304,8 @@ def normalize(raw, day, config):
     return package
 
 
-def _duck(path, **request):
+def _duck(data, path, **request):
+    path = data.path(path)
     python = os.getenv("LONEWOLF_DUCKDB_PYTHON", sys.executable)
     proc = subprocess.run(
         [python, "-IB", str(Path(__file__).with_name("duck_worker.py")), str(path)],
@@ -310,7 +317,7 @@ def _duck(path, **request):
         env={
             "TMPDIR": str(path.parent),
             "HOME": str(path.parent),
-            "LONEWOLF_DATA_DIR": str(path.parent),
+            "LONEWOLF_DATA_DIR": str(data.root),
         },
     )
     if proc.returncode:
@@ -321,7 +328,7 @@ def _duck(path, **request):
 
 def read_market(data, tickers=None):
     data.path("market.duckdb.wal")
-    return _duck(data.path("market.duckdb"), tickers=tickers)
+    return _duck(data, "market.duckdb", tickers=tickers)
 
 
 @contextmanager
@@ -337,6 +344,6 @@ def publish(data, package, tickers):
         stage = data.path(Path(temp) / "stage.duckdb")
         if target.exists():
             copyfile(target, stage)
-        _duck(stage, write=package)
-        yield _duck(stage, tickers=tickers)
+        _duck(data, stage, write=package)
+        yield _duck(data, stage, tickers=tickers)
         stage.replace(target)

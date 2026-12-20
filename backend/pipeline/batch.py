@@ -237,7 +237,11 @@ def compare(session, run, events, config, gaps, market, risks, source):
     # 1 billion CNY = 10 亿元. Keep the comparison and persisted values in billions.
     turnover_yi = Decimal(str(breadth["turnover_billion"])).scaleb(1)
     hint = "（低成交提示）" if breadth["low_turnover"] else ""
-    background = f"{day} {source} · {breadth['regime']} · 沪深300 {breadth['index_close']} / MA20 {breadth['index_ma']} · 全A成交 {turnover_yi:f} 亿元{hint} · 均额比 {breadth['turnover_ratio']} · 封板率 {breadth['seal_rate']} · 涨跌停比 {breadth['limit_ratio']} · 宏观背景 {dump(macro)}"
+    limit_label = breadth["limit_ratio"]
+    if limit_label is None:
+        up = breadth["limit_up"]
+        limit_label = f"{up}/0（无跌停）" if up else "0/0"
+    background = f"{day} {source} · {breadth['regime']} · 沪深300 {breadth['index_close']} / MA20 {breadth['index_ma']} · 全A成交 {turnover_yi:f} 亿元{hint} · 均额比 {breadth['turnover_ratio']} · 封板率 {breadth['seal_rate']} · 涨跌停比 {limit_label} · 宏观背景 {dump(macro)}"
     reason = (
         "无通过来源核验和排雷的精研事件" if not items else "技术规则拦截或展示名额为零"
     )

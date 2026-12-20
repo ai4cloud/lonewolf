@@ -71,18 +71,27 @@ def shape(bars, rule):
     opening = dec(today["open"])
     low = dec(today["low"])
     prior = setup["instant_bounce_prior_above_lookback"]
-    stable = last >= opening or last - low >= (opening - last) * dec(
-        setup["lower_shadow_body_ratio"]
+    high = dec(today["high"])
+    lower = min(opening, last) - low
+    upper = high - max(opening, last)
+    bullish = last > opening
+    stable = bullish or (
+        lower > 0
+        and lower >= (opening - last) * dec(setup["lower_shadow_body_ratio"])
+        and lower > upper
+        and lower >= (high - low) * dec(setup["lower_shadow_min_range_ratio"])
     )
     reclaim = (
         below == setup["instant_bounce_max_below_days"]
         and len(c) >= p + below + 1
-        and last >= opening
+        and bullish
     )
+    touch_line = line * (1 + pct(setup["instant_bounce_touch_tol_pct"]))
     touch = (
-        below == 0
-        and min(c[-prior - 1 : -1]) >= line
-        and low <= line * (1 + pct(setup["instant_bounce_touch_tol_pct"]))
+        len(c) >= p + prior
+        and all(c[j] >= ma[j] for j in range(-prior - 1, -1))
+        and max(c[-prior - 1 : -1]) > touch_line
+        and low <= touch_line
         and stable
     )
     if reclaim or touch:
