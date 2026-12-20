@@ -42,15 +42,9 @@ def execute(
         raise ValueError("批次参数无效")
     now = now.astimezone(tz)
     day = run_date or now.date().isoformat()
-    config = rules()
     if technical:
         if date.fromisoformat(day).isoformat() != day:
             raise ValueError("运行日期无效")
-        if (
-            day > now.date().isoformat()
-            or now.isoformat() < day + "T" + config["market"][session_type + "_start"]
-        ):
-            raise ValueError("批次尚未到启动时间")
     elif run_date:
         raise ValueError("仅技术批次接受补跑日期")
     private = settings.private()
@@ -60,6 +54,12 @@ def execute(
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
         session.exec(text("BEGIN IMMEDIATE"))
+        config = rules()
+        if technical and (
+            day > now.date().isoformat()
+            or now.isoformat() < day + "T" + config["market"][session_type + "_start"]
+        ):
+            raise ValueError("批次尚未到启动时间")
         prior = session.exec(
             select(Run).where(
                 Run.run_date == day,

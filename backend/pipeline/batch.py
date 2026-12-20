@@ -104,7 +104,7 @@ def finish(data, session, run, events, config, gaps, jobs):
                 json.loads(cache.risks or "{}"),
                 source,
             )
-            settle(session, market, run.run_date)
+            settle(session, market, run.run_date, recorded_on=run.cutoff[:10])
             session.flush()
         return result
     except Gap as error:

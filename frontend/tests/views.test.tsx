@@ -331,3 +331,71 @@ test("保存期间先发的体检迟到时不回填旧报告", async () => {
   expect(host.textContent).not.toContain("订单撤销");
   expect(host.textContent).toContain("流水已保存");
 });
+
+test("合成进化面板按显式操作审批回滚，差异仅作文本", async () => {
+  const window = { n: 15, win_rate: 0.6, excess: 0.01, wilson95: [0.32, 0.84] };
+  const arm = { picks: 1, net_excess: 0.01 };
+  sources.evolution = {
+    version: "2.1.2",
+    sources: {
+      "合成::甲": {
+        total_topics: 33,
+        verification_rate: 0.5,
+        t10: window,
+        t20: window,
+        immature: 0,
+        duplicates: 18,
+        cross_cluster: 1,
+        gap: 0,
+      },
+    },
+    ab: {
+      A: arm,
+      B: arm,
+      fill_rate: 1,
+      paired: 1,
+      round_trip_bps: 10,
+      delta: 0,
+      mae_bins: [1, 2, 3],
+      missed: [],
+    },
+    l3: { days: 10, n: 30, gap: 0, immature: 2 },
+    audit: [],
+    playbook: [],
+    pending: [
+      {
+        proposal_id: "synthetic",
+        rules_version: "2.1.2",
+        layer: "L1",
+        affected: ["000011"],
+        yaml_diff: script,
+        evidence: { n: 15 },
+      },
+    ],
+    history: [
+      { action: "TEMPLATE", version: "2.1.1" },
+      { action: "L1", version: "2.1.2" },
+    ],
+  };
+  for (const action of ["generate", "approve", "rollback"])
+    sources["evolution/" + action] = {};
+  await show();
+  await click("进化诊断");
+  expect(host.querySelector("script")).toBeNull();
+  expect(host.textContent).toContain("Wilson 95%");
+  expect(host.textContent).toContain(script);
+  expect(request.mock.calls.every(([, o]) => o.method === "GET")).toBe(true);
+  for (const label of ["生成 L1", "提炼 L2", "运行 L3", "人工批准", "回滚到"])
+    await click(label);
+  expect(
+    request.mock.calls
+      .filter(([, o]) => o.method === "POST")
+      .map(([url, o]) => [url, JSON.parse(String(o.body))])
+  ).toEqual([
+    ["/api/evolution/generate", { layer: "L1", source: "合成::甲" }],
+    ["/api/evolution/generate", { layer: "L2" }],
+    ["/api/evolution/generate", { layer: "L3" }],
+    ["/api/evolution/approve", { proposal_id: "synthetic" }],
+    ["/api/evolution/rollback", { version: "2.1.1", baseline: "2.1.2" }],
+  ]);
+});

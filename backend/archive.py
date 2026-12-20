@@ -10,6 +10,7 @@ from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
 
+from backend.evolution.history import files as rule_files
 from backend.store import dump, safe_path
 
 DB = "workbench.sqlite"
@@ -51,6 +52,10 @@ def backup(data, name):
                 ):
                     source.backup(target)
                 files = [DB]
+                for item in rule_files(data.root):
+                    (stage / item).parent.mkdir(parents=True, exist_ok=True)
+                    copyfile(data.path(item), stage / item)
+                    files.append(item)
                 if data.path(MARKET).exists():
                     copyfile(data.path(MARKET), stage / MARKET)
                     files.append(MARKET)
@@ -90,26 +95,50 @@ def restore(data, name, target):
     if not isinstance(files, dict) or DB not in files:
         raise ValueError
     actual = {p.name for p in src.iterdir()}
-    if actual != {"manifest.json", "reports", DB} | (
-        {MARKET} if MARKET in files else set()
-    ):
+    versions = {item for item in files if item.startswith("rules/")}
+    if versions:
+        folder_path = safe_path(src / "rules")
+        found = set()
+        for path in folder_path.iterdir():
+            if path.name == "versions":
+                found.update(
+                    "rules/versions/" + p.name for p in safe_path(path).iterdir()
+                )
+            else:
+                found.add("rules/" + path.name)
+        if found != versions:
+            raise ValueError
+    if actual != ({"rules"} if versions else set()) | {
+        "manifest.json",
+        "reports",
+        DB,
+    } | ({MARKET} if MARKET in files else set()):
         raise ValueError
     if {"reports/" + p.name for p in safe_path(src / "reports").iterdir()} != set(
         files
-    ) - {DB, MARKET}:
+    ) - {DB, MARKET} - versions:
         raise ValueError
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with TemporaryDirectory(dir=dest.parent) as tmp:
         stage = Path(tmp)
         (stage / "reports").mkdir()
         for item, checksum in files.items():
-            if item not in (DB, MARKET) and not re.fullmatch(
+            if item in versions:
+                if not re.fullmatch(
+                    r"rules/(catalog\.json|active\.yaml|versions/[0-9]+\.[0-9]+\.[0-9]+\.yaml)",
+                    item,
+                ):
+                    raise ValueError
+                (stage / item).parent.mkdir(parents=True, exist_ok=True)
+            elif item not in (DB, MARKET) and not re.fullmatch(
                 r"reports/[a-f0-9]{32}\.(html|txt)", item
             ):
                 raise ValueError
             copyfile(safe_path(src / item), stage / item)
             if digest(stage / item) != checksum:
                 raise ValueError
+        if versions != set(rule_files(stage)):
+            raise ValueError
         with closing(
             sqlite3.connect((stage / DB).as_uri() + "?mode=ro&immutable=1", uri=True)
         ) as db:
@@ -121,7 +150,7 @@ def restore(data, name, target):
                 for (ident,) in db.execute("select run_id from pipeline_runs")
                 for ext in ("html", "txt")
             }
-            if expected != set(files) - {DB, MARKET}:
+            if expected != set(files) - {DB, MARKET} - versions:
                 raise ValueError
         if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
             raise ValueError

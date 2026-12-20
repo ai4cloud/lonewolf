@@ -1,6 +1,6 @@
 # LoneWolf — 个人自进化 A 股波段事件投研工作台
 
-> **当前状态**　[M1a 离线阅读与证据报告](./docs/M1A_OFFLINE.md)、[M1b 离线行情、A/B 对照与观察账本](./docs/M1B_OFFLINE.md) 和 [M2 本地 Web 工作台、持仓体检与恢复](./docs/M2_OFFLINE.md) 已提供合成演示和自动化验收。真实数据接口、模型、通知、阅读效果与收益均未验证。
+> **当前状态**　[M1a 离线阅读与证据报告](./docs/M1A_OFFLINE.md)、[M1b 离线行情、A/B 对照与观察账本](./docs/M1B_OFFLINE.md)、[M2 本地 Web 工作台、持仓体检与恢复](./docs/M2_OFFLINE.md) 和 [M3 进化诊断、人工审批与只读 MCP](./docs/M3_OFFLINE.md) 已提供合成演示和自动化验收。真实数据接口、模型、通知、阅读效果与收益均未验证。
 
 ## 项目定位
 
@@ -23,7 +23,7 @@
 
 ## 配置基线
 
-- [config/rules.yaml](./config/rules.yaml)：唯一生效版本配置（四层漏斗、`MA888` 五态、信源权重与进化护栏）
+- [config/rules.yaml](./config/rules.yaml)：默认模板，运行时优先使用数据根内的 `rules/active.yaml` （四层漏斗、`MA888` 五态、信源权重与进化护栏）
 - [config/.env.example](./config/.env.example)：环境变量模板（实际密钥、DuckDB/SQLite 运行库与私域记忆存放于本机非网盘同步目录 `~/.local/share/lonewolf/`）
 
 ## 交付路线图

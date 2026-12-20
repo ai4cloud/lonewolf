@@ -10,6 +10,10 @@ export async function api<T>(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
+  if (r.status === 409)
+    throw Error(
+      "已处理、基线或证据变化，或已达月度上限。请刷新并重新核对差异。"
+    );
   if (!r.ok)
     throw Error(
       r.status === 422 ? "请核对代码、批次及可用余量" : "本地服务暂时不可用"

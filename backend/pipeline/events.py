@@ -404,7 +404,7 @@ def build(session, run, group, watch, rule):
     )
 
 
-def research(event, meter, ports, rule):
+def research(event, meter, ports, rule, lessons):
     refs = json.loads(event.evidence_refs_json)
     if meter.calls >= rule["deep_research_budget_max"]:
         result, error = None, "精研名额已满"
@@ -415,6 +415,7 @@ def research(event, meter, ports, rule):
             Research,
             refs,
             lambda: simulated_research(refs, event.category),
+            lessons=lessons,
         )
     if not result:
         event.status = PENDING
@@ -429,6 +430,8 @@ def research(event, meter, ports, rule):
         if ref.get("title_only"):
             level = "PENDING"
         facts.append(dict(**fact.model_dump(), level=level))
+    if not ports.deep:
+        result.counterarguments.extend(item["reason"] for item in lessons)
     event.facts_json = dump(facts)
     event.elasticity = result.elasticity
     event.inferred_impact_and_assumptions = dump(result.assumptions)
@@ -462,7 +465,11 @@ def process(session, inputs, run, rules, settings, ports, meter, now, gaps):
     )
     for e, group in pairs:
         if e.status == "READY":
-            research(e, meter, ports, rule)
+            from backend.evolution.history import retrieve
+
+            research(
+                e, meter, ports, rule, retrieve(rules, e.category, run.run_date, now)
+            )
         if e.verification_level == "UNVERIFIED" and e.status in (
             "RESEARCHED",
             "NEGATIVE_UPDATE",

@@ -13,6 +13,7 @@ from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
+from backend import evolution
 from backend.adapters.model import Strict
 from backend.api.read import book, chart, checkup, project
 from backend.cli import Submission, Vote, feedback, stats
@@ -222,5 +223,25 @@ def create_app():
     @app.get("/api/stats")
     def statistics(s: DB, run_id: str | None = None):
         return stats(s, run_id)
+
+    @app.exception_handler(evolution.Conflict)
+    async def conflict(_, exc):
+        return JSONResponse({"detail": str(exc)}, 409)
+
+    @app.get("/api/evolution")
+    def dashboard():
+        return evolution.dashboard()
+
+    @app.post("/api/evolution/generate")
+    def generate(request: evolution.Generate):
+        return evolution.command(request)
+
+    @app.post("/api/evolution/approve")
+    def approve(request: evolution.Approval):
+        return evolution.command(request)
+
+    @app.post("/api/evolution/rollback")
+    def rollback(request: evolution.Rollback):
+        return evolution.command(request)
 
     return app

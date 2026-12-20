@@ -84,7 +84,50 @@ def main():
     restore_parser = cmds.add_parser("restore")
     restore_parser.add_argument("name")
     restore_parser.add_argument("target")
+    cmds.add_parser("mcp")
+    cmds.add_parser("diagnose")
+    generate = cmds.add_parser("propose")
+    generate.add_argument("layer", choices=["L1", "L2", "L3"])
+    generate.add_argument("--source", default="")
+    cmds.add_parser("approve").add_argument("proposal_id")
+    rollback = cmds.add_parser("rollback")
+    rollback.add_argument("version")
+    rollback.add_argument("--baseline", required=True)
     args = parser.parse_args()
+    if args.action in ("mcp", "diagnose", "propose", "approve", "rollback"):
+        import os
+
+        from backend import evolution
+
+        if not os.getenv("LONEWOLF_DATA_DIR"):
+            parser.error("需要独立数据目录")
+        try:
+            if args.action == "mcp":
+                from backend.mcp_server import serve
+
+                serve()
+            elif args.action == "diagnose":
+                print(dump(evolution.dashboard()))
+            else:
+                schema = {
+                    "propose": evolution.Generate,
+                    "approve": evolution.Approval,
+                    "rollback": evolution.Rollback,
+                }[args.action]
+                print(
+                    dump(
+                        evolution.command(
+                            schema(
+                                **{k: v for k, v in vars(args).items() if k != "action"}
+                            )
+                        )
+                    )
+                )
+        except evolution.Conflict as exc:
+            parser.error(str(exc))
+        except Exception:
+            parser.error("请核对参数、规则和本地数据")
+        return
     if args.action in ("web", "backup", "restore"):
         import os
 

@@ -33,7 +33,7 @@ def metrics(entry, series, benchmark, terms):
     )
 
 
-def settle(session, market, day):
+def settle(session, market, day, *, recorded_on):
     # All prices for each calculation come from one factor vintage. Never divide
     # a current adjusted exit by the frozen, pre-corporate-action signal price.
     indices = defaultdict(dict)
@@ -83,6 +83,8 @@ def settle(session, market, day):
                     idx[end]["close"] / idx[obs.day]["close"] - 1,
                     terms,
                 )
+                # A delayed batch can observe this endpoint much later than T+h.
+                close_metrics["settled_on"] = recorded_on
                 if obs.execution == "OPEN":
                     open_metrics = metrics(
                         period[0]["open"],

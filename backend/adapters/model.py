@@ -57,12 +57,19 @@ class Standard:
         if self.model not in models.get(self.base_url, set()) or self.ceiling <= 0:
             raise ValueError("仅支持标准端点与有效费用上界")
 
-    def request(self, schema, texts):
+    def request(self, schema, texts, lessons=()):
         task = (
             "提取主体、核心产品或项目、硬催化、反向变化和初筛分。"
             if schema is Screen
             else "逐字摘录事实，引用从零开始的资料序号。分列弹性、假设、至少三条反证和可观察的证伪条件。"
         )
+        if lessons:
+            task += "将以下获批复盘条文用于反证，不能作为事实证据。" + dump(
+                [
+                    {"reason": r["reason"], "invalidation": r["invalidation"]}
+                    for r in lessons
+                ]
+            )
         body = {
             "model": self.model,
             "messages": [
@@ -94,7 +101,7 @@ class Meter:
         )
         self.calls = sum(r.stage == "deep" and r.status != "BUDGET" for r in rows)
 
-    def call(self, adapter, item, schema, refs, simulate):
+    def call(self, adapter, item, schema, refs, simulate, lessons=()):
         stage = "fast" if schema is Screen else "deep"
         ceiling = adapter.ceiling if adapter else Decimal(0)
         row = Usage(
@@ -112,7 +119,11 @@ class Meter:
         cost = ceiling
         try:
             if adapter:
-                response = adapter.request(schema, [r["text"] for r in refs])
+                response = adapter.request(
+                    schema,
+                    [r["text"] for r in refs],
+                    **({"lessons": lessons} if lessons else {}),
+                )
                 usage = response["usage"]
                 charge = Decimal(str(usage["cost_cny"]))
                 if not (0 <= charge <= ceiling):
