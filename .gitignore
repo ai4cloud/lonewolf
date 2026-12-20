@@ -1,0 +1,45 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Secrets & local env
+.env
+.env.*
+!.env.example
+credentials.env
+*.pem
+*.key
+
+# Runtime data, private caches & personal memories (keep outside synced/git folders)
+data/
+memory/
+logs/
+out/
+*.duckdb
+*.duckdb.wal
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.parquet
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Frontend / Node
+node_modules/
+dist/
+build/
+.vite/
+*.log
