@@ -33,7 +33,13 @@ def execute(
     report_version=1,
     technical=False,
     run_date=None,
+    live=None,
 ):
+    if live:
+        if technical or ports or settings or now:
+            raise ValueError("仅支持本地收件箱")
+        settings = Settings()
+        ports = Ports(fast=live.fast, deep=live.deep)
     settings = settings or Settings.environment()
     ports = ports or Ports()
     tz = ZoneInfo("Asia/Shanghai")
@@ -48,7 +54,7 @@ def execute(
     elif run_date:
         raise ValueError("仅技术批次接受补跑日期")
     private = settings.private()
-    data = Data()
+    data = Data(root=live.root) if live else Data()
     with (
         Session(data.engine, expire_on_commit=False) as session,
         ThreadPoolExecutor(max_workers=2) as pool,
@@ -88,7 +94,14 @@ def execute(
         if settings.channel != "none" and not private:
             gaps.append("未通过单聊校验，仅留本地")
             run.notification = "REJECTED"
-        meter = Meter(session, run, settings.budget)
+        if live:
+            from backend.adapters.live import LiveMeter
+
+            meter = LiveMeter(
+                session, live, config["event_filter"]["deep_research_budget_max"], run
+            )
+        else:
+            meter = Meter(session, run, settings.budget)
         intake = Intake(session, data, ports, now, settings.group, gaps)
         cp = collect(
             session,
@@ -100,7 +113,7 @@ def execute(
         )
         if cp.gap_note:
             gaps.append("星球缺页 " + cp.gap_note)
-        intake.inbox()
+        intake.inbox(live)
         latest = select(func.max(Topic.id)).group_by(Topic.topic_id)
         for topic in session.exec(
             select(Topic).where(

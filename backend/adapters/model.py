@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlmodel import select
 
+from backend.adapters.live_config import valid_route
 from backend.adapters.ports import redact
 from backend.store import Usage, dump
 
@@ -41,6 +42,14 @@ class Research(Strict):
     falsification_conditions: list[Text] = Field(min_length=1)
 
 
+def instruction(schema):
+    return (
+        "提取主体、核心产品或项目、硬催化、反向变化和初筛分。"
+        if schema is Screen
+        else "逐字摘录事实，引用从零开始的资料序号。分列弹性、假设、至少三条反证和可观察的证伪条件。"
+    )
+
+
 @dataclass(frozen=True)
 class Standard:
     base_url: str
@@ -50,19 +59,15 @@ class Standard:
 
     # The injected transport supplies billing metadata, never model-generated.
     def __post_init__(self):
-        models = {
-            "https://api.deepseek.com": {"deepseek-flash", "deepseek-v4-pro"},
-            "https://open.bigmodel.cn/api/paas/v4": {"glm-5.4"},
-        }
-        if self.model not in models.get(self.base_url, set()) or self.ceiling <= 0:
+        if (
+            not valid_route(self.base_url, self.model)
+            or not self.ceiling.is_finite()
+            or self.ceiling <= 0
+        ):
             raise ValueError("仅支持标准端点与有效费用上界")
 
     def request(self, schema, texts, lessons=()):
-        task = (
-            "提取主体、核心产品或项目、硬催化、反向变化和初筛分。"
-            if schema is Screen
-            else "逐字摘录事实，引用从零开始的资料序号。分列弹性、假设、至少三条反证和可观察的证伪条件。"
-        )
+        task = instruction(schema)
         if lessons:
             task += "将以下获批复盘条文用于反证，不能作为事实证据。" + dump(
                 [
@@ -92,12 +97,24 @@ class Standard:
         return self.transport(self.base_url + "/chat/completions", body)
 
 
+def validate(schema, raw, refs):
+    result = schema.model_validate_json(raw)
+    if schema is Research:
+        if len(set(result.counterarguments)) < 3 or any(
+            fact.quote not in refs[fact.evidence_ref]["text"] for fact in result.facts
+        ):
+            raise ValueError
+    return result
+
+
 class Meter:
+    inbox_only = False
+
     def __init__(self, session, run, budget):
         self.session, self.run = session, run
         rows = session.exec(select(Usage).where(Usage.day == run.run_date)).all()
         self.remaining = Decimal(str(budget)) - sum(
-            Decimal(str(r.cost_cny)) for r in rows
+            Decimal(r.exact_cny or str(r.cost_cny)) for r in rows
         )
         self.calls = sum(r.stage == "deep" and r.status != "BUDGET" for r in rows)
 
@@ -133,13 +150,7 @@ class Meter:
                 raw = response["choices"][0]["message"]["content"]
             else:
                 raw = dump(simulate())
-            result = schema.model_validate_json(raw)
-            if schema is Research:
-                if len(set(result.counterarguments)) < 3 or any(
-                    fact.quote not in refs[fact.evidence_ref]["text"]
-                    for fact in result.facts
-                ):
-                    raise ValueError
+            result = validate(schema, raw, refs)
             row.status = "OK"
             return result, row.status
         except Exception as exc:

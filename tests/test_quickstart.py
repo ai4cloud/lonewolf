@@ -1,5 +1,6 @@
 """Quickstart acceptance. Opt in to real loopback with warmed, isolated caches."""
 
+import errno
 import json
 import os
 import re
@@ -10,7 +11,7 @@ import socket
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pytest
@@ -285,18 +286,41 @@ def test_qs04_m3(trial):
 
 
 def test_qs05_ports(trial):
-    with occupied(8765) as first:
+    def assert_occupied(port):
+        with pytest.raises(OSError) as conflict, occupied(port):
+            pytest.fail("应有的端口冲突未发生")
+        assert conflict.value.errno == errno.EADDRINUSE
+
+    def check_shift(start, selected):
+        assert selected > start
+        for skipped in range(start, selected):
+            assert_occupied(skipped)
+        print(f"回环冲突 {start} → {selected}")
+
+    with ExitStack() as sockets:
+        try:
+            sockets.enter_context(occupied(8765))
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
         with serving(trial, "--m3") as (port, _):
-            assert port == 8766
-        assert first.getsockname() == (HOST, 8765)
+            check_shift(8765, port)
+        # Never contact another listener. Independently prove that a listener
+        # owned by this test survives both startup and shutdown.
+        first = sockets.enter_context(occupied(0))
+        while first.getsockname()[1] == 65535:
+            first = sockets.enter_context(occupied(0))
+        start = first.getsockname()[1]
+        with serving(trial, "--port", str(start), "--m3") as (port, _):
+            check_shift(start, port)
+        assert first.getsockname() == (HOST, start)
+        assert_occupied(start)
     with serving(trial, "--port", "18765", "--m3") as (port, _):
         assert port == 18765
     with occupied(65535):
         reject(environment(trial), "--port", "65535", error="占满")
     (trial / "venv/bin/lonewolf").chmod(0o600)
     reject(environment(trial), "--m3", "--no-open", error="提前退出")
-    with occupied(8765):
-        pass
 
 
 def test_qs06_paths(tmp_path):
