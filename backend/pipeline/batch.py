@@ -188,6 +188,7 @@ def compare(session, run, events, config, gaps, market, risks, source):
     )
     picks = []
     blocked = []
+    lookup = {e.event_id: e for e in events}
     for arm, results in zip("AB", arms, strict=True):
         for row in results:
             event_id = row["event_id"]
@@ -226,7 +227,12 @@ def compare(session, run, events, config, gaps, market, risks, source):
                 if row["pool"] == "PICK":
                     picks.append(event_id)
                 if row["pool"] == "BLOCKED":
-                    blocked.append(f"{day} {row['ticker']} {'、'.join(row['reasons'])}")
+                    blocked.append(
+                        (
+                            lookup[event_id],
+                            f"{day} {row['ticker']} {'、'.join(row['reasons'])}",
+                        )
+                    )
             else:
                 cards[event_id] += "\n" + detail
     macro = {
@@ -250,7 +256,16 @@ def compare(session, run, events, config, gaps, market, risks, source):
         reason=reason,
         cards=cards,
         picks=picks,
-        blocked=blocked[
-            : min(2, config["event_filter"]["brief_blocked_highlights_max"])
-        ],
+        blocked=[
+            v for _, v in sorted(blocked, key=lambda pair: blocked_order(pair[0]))
+        ][: min(2, config["event_filter"]["brief_blocked_highlights_max"])],
+    )
+
+
+def blocked_order(event):
+    return (
+        not event.priority,
+        event.verification_level != "VERIFIED_FILING",
+        -event.signal_score,
+        event.event_id,
     )

@@ -86,7 +86,16 @@ def test_m1b10_rolling_and_actions():
     assert obs["000005"].signal_close == 100 and obs["000005"].next_open == 52
     assert json.loads(action.close_metrics)["change"] == pytest.approx(0.1)
     assert json.loads(action.open_metrics)["change"] == pytest.approx(55 / 52 - 1)
-    assert by[obs["000006"].event_id, 1].status == "PATH_UNKNOWN"
+    dual = by[obs["000006"].event_id, 1]
+    assert dual.status == obs["000006"].execution == "OPEN"
+    assert (
+        json.loads(dual.close_metrics)["path"]
+        == json.loads(dual.open_metrics)["path"]
+        == "PATH_UNKNOWN"
+    )
+    assert json.loads(by[obs["000002"].event_id, 3].close_metrics)[
+        "change"
+    ] == pytest.approx(0.05)
 
 
 def test_m1b11_morning(data):

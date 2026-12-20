@@ -27,7 +27,7 @@ def write(db, package):
     ]:
         raise ValueError("invalid daily row")
     db.execute("""create or replace view v_symbol as select distinct ticker,
-        case when ticker[1] in ('6','5') then 'SH' when ticker[1] in ('4','8','9')
+        case when ticker[1] in ('6','5') or ticker[:3]='900' then 'SH' when ticker[1] in ('4','8') or ticker[:2]='92'
         then 'BJ' else 'SZ' end exchange_code from wb_raw_daily""")
     db.execute("""create or replace view v_daily as select * from wb_raw_daily""")
     db.execute("""create or replace view v_daily_qfq as
@@ -71,8 +71,9 @@ def read(db, tickers):
         if name in ("v_daily", "v_daily_qfq") and tickers is not None:
             query += " where ticker in (select unnest(?::varchar[]))"
             args = [tickers]
-        if name != "v_symbol":
-            query += " order by trade_date,ticker"
+        query += (
+            " order by ticker" if name == "v_symbol" else " order by trade_date,ticker"
+        )
         cursor = db.execute(query, args)
         keys = [c[0] for c in cursor.description]
         result[name] = [dict(zip(keys, row, strict=True)) for row in cursor.fetchall()]

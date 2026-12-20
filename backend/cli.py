@@ -77,7 +77,48 @@ def main():
     cmds.add_parser("m1b-demo")
     cmds.add_parser("feedback")
     cmds.add_parser("stats").add_argument("--run-id")
+    web = cmds.add_parser("web")
+    web.add_argument("--host", choices=["127.0.0.1"], default="127.0.0.1")
+    web.add_argument("--port", type=int, default=8765)
+    cmds.add_parser("backup").add_argument("name")
+    restore_parser = cmds.add_parser("restore")
+    restore_parser.add_argument("name")
+    restore_parser.add_argument("target")
     args = parser.parse_args()
+    if args.action in ("web", "backup", "restore"):
+        import os
+
+        if not os.getenv("LONEWOLF_DATA_DIR"):
+            parser.error("需要独立数据目录")
+        try:
+            if args.action == "web":
+                import uvicorn
+
+                from backend.api import create_app
+
+                if not 1 <= args.port <= 65535:
+                    raise ValueError
+                uvicorn.run(
+                    create_app(),
+                    host=args.host,
+                    port=args.port,
+                    proxy_headers=False,
+                    access_log=False,
+                    ws="none",
+                )
+            else:
+                from backend.archive import backup, restore
+
+                print(
+                    dump(
+                        backup(Data(), args.name)
+                        if args.action == "backup"
+                        else restore(Data(), args.name, args.target)
+                    )
+                )
+        except Exception:
+            parser.error("本地操作失败，请检查离线依赖、路径和完整性")
+        return
     if args.action == "m1b-demo":
         from backend.demo import demo
 

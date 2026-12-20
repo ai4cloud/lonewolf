@@ -65,7 +65,18 @@ def settle(session, market, day):
             period = [adjusted.get((t, d)) for d in days[:h]]
             status = obs.execution
             close_metrics = open_metrics = None
-            if all(period):
+            missing = [
+                raw.get((t, d), {}).get("status", "MISSING")
+                for d, b in zip(days[:h], period, strict=True)
+                if not b
+            ]
+            # Suspensions are gaps in the price path. Never impute an endpoint.
+            if not period[-1] or any(state != "SUSPENDED" for state in missing):
+                status = next(
+                    (state for state in missing if state != "SUSPENDED"), "SUSPENDED"
+                )
+            else:
+                period = [b for b in period if b]
                 close_metrics = metrics(
                     adjusted[t, obs.day]["close"],
                     period,
@@ -79,20 +90,6 @@ def settle(session, market, day):
                         idx[end]["close"] / idx[days[0]]["open"] - 1,
                         terms,
                     )
-                if any(
-                    x and x["path"] == "PATH_UNKNOWN"
-                    for x in (close_metrics, open_metrics)
-                ):
-                    status = "PATH_UNKNOWN"
-            else:
-                status = next(
-                    (
-                        raw.get((t, d), {}).get("status", "MISSING")
-                        for d in days[:h]
-                        if (t, d) not in adjusted
-                    ),
-                    "MISSING",
-                )
             session.add(
                 Settlement(
                     run_id=obs.run_id,
