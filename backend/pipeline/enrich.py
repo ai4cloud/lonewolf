@@ -202,7 +202,7 @@ class Intake:
         self.session.flush()
         return a
 
-    def inbox(self):
+    def inbox(self, live=None):
         for path in sorted(self.data.path("inbox").iterdir()):
             kind = path.suffix[1:].lower()
             if kind not in ("txt", "md", "pdf", "xlsx"):
@@ -215,18 +215,19 @@ class Intake:
             self.ingest(
                 dict(
                     topic_id="inbox-" + digest(path.name),
-                    title=path.name,
-                    text=text,
+                    title=live.scrub(decode(path.name)) if live else path.name,
+                    text=live.scrub(decode(text)) if live else text,
                     create_time=self.now.isoformat(),
                 ),
                 manual=True,
+                inbox_only=bool(live),
             )
 
-    def ingest(self, payload, manual=False):
+    def ingest(self, payload, manual=False, inbox_only=False):
         key = str(payload["topic_id"])
         talk = payload.get("talk", payload)
         raw = (payload.get("title", "") + "\n" + talk.get("text", "")).strip()
-        text = decode(raw)
+        text = raw if inbox_only else decode(raw)
         images = talk.get("images", [])
         files = [
             f
@@ -314,6 +315,9 @@ class Intake:
         except ValueError:
             urls = []
             unread.append("链接无效")
+        if inbox_only and urls:
+            self.gaps.append(f"{key} 仅处理本地正文，未读取外部链接")
+            urls = []
         if "#笔记链接#" in tags and not urls:
             unread.append("笔记链接空")
         for provider, nid, url in urls:

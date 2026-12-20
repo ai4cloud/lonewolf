@@ -59,9 +59,13 @@ def safe_path(path):
 
 
 class Data:
-    def __init__(self):
+    def __init__(self, *, root=None):
         self.root = safe_path(
-            Path(os.getenv("LONEWOLF_DATA_DIR", "~/.local/share/lonewolf")).expanduser()
+            root
+            if root is not None
+            else Path(
+                os.getenv("LONEWOLF_DATA_DIR", "~/.local/share/lonewolf")
+            ).expanduser()
         )
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         for directory in ("inbox", "cache", "memory/supply_chains", "reports"):
@@ -94,6 +98,29 @@ class Data:
                     conn.exec_driver_sql(
                         "alter table health add column input_fingerprint varchar"
                     )
+
+            # Probes and crash-recovered charges have no business run. Rebuild
+            # the old NOT NULL foreign key atomically, preserving legacy rows.
+            def legacy_usage():
+                return not any(
+                    row[1] == "exact_cny"
+                    for row in conn.exec_driver_sql("pragma table_info(llm_usage_log)")
+                )
+
+            if legacy_usage():
+                if not conn.connection.driver_connection.in_transaction:
+                    conn.exec_driver_sql("begin immediate")
+                if legacy_usage():
+                    conn.exec_driver_sql(
+                        "alter table llm_usage_log rename to legacy_usage"
+                    )
+                    conn.exec_driver_sql("drop index if exists ix_llm_usage_log_day")
+                    Usage.__table__.create(conn)
+                    columns = "id,run_id,day,item,stage,model,status,tokens,cost_cny"
+                    conn.exec_driver_sql(
+                        f"insert into llm_usage_log ({columns}) select {columns} from legacy_usage"
+                    )
+                    conn.exec_driver_sql("drop table legacy_usage")
             for operation in ("update", "delete"):
                 conn.exec_driver_sql(f"""create trigger if not exists freeze_snapshot_{operation}
                     before {operation} on snapshot begin
@@ -310,7 +337,7 @@ class Watch(SQLModel, table=True):
 class Usage(SQLModel, table=True):
     __tablename__ = "llm_usage_log"
     id: str = Field(default_factory=uid, primary_key=True)
-    run_id: str = Field(foreign_key="pipeline_runs.run_id")
+    run_id: str | None = Field(default=None, foreign_key="pipeline_runs.run_id")
     day: str = Field(index=True)
     item: str
     stage: str
@@ -318,6 +345,9 @@ class Usage(SQLModel, table=True):
     status: str
     tokens: int = 0
     cost_cny: float = 0
+    exact_cny: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
 
 
 class Feedback(SQLModel, table=True):

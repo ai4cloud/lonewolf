@@ -130,7 +130,9 @@ def screen_topics(session, inputs, run, rules, ports, meter, gaps):
             source,
             rules["source_weights"],
         )
-        unread = topic.enrichment_status == PENDING or status not in ("OK", "BUDGET")
+        unread = topic.enrichment_status == PENDING or (
+            status != "OK" and (meter.inbox_only or status != "BUDGET")
+        )
         if status != "OK":
             gaps.append(f"{topic.topic_id} 初筛 {status} 关键词兜底")
         topic.screen_status = PENDING if unread else "DONE"
@@ -269,7 +271,7 @@ def groups(signals, days):
     )
 
 
-def build(session, run, group, watch, rule):
+def build(session, run, group, watch, rule, *, inbox_only=False):
     first = group[0]
     s = first.screen
     score = max(i.score for i in group)
@@ -311,7 +313,7 @@ def build(session, run, group, watch, rule):
                 eligible = [
                     r for r in old if earliest <= instant(r["published_at"]) <= newest
                 ]
-                if eligible:
+                if eligible and not inbox_only:
                     parent = previous.event_id
                     refs.extend(
                         r
@@ -452,7 +454,7 @@ def process(session, inputs, run, rules, settings, ports, meter, now, gaps):
     coverage = filings(session, run, signals, watch, settings, ports, rule, now, gaps)
     pairs = []
     for group in groups(signals, rule["cluster_window_days"]):
-        e = build(session, run, group, watch, rule)
+        e = build(session, run, group, watch, rule, inbox_only=meter.inbox_only)
         session.add(e)
         session.flush()
         pairs.append((e, group))
@@ -468,7 +470,13 @@ def process(session, inputs, run, rules, settings, ports, meter, now, gaps):
             from backend.evolution.history import retrieve
 
             research(
-                e, meter, ports, rule, retrieve(rules, e.category, run.run_date, now)
+                e,
+                meter,
+                ports,
+                rule,
+                []
+                if meter.inbox_only
+                else retrieve(rules, e.category, run.run_date, now),
             )
         if e.verification_level == "UNVERIFIED" and e.status in (
             "RESEARCHED",

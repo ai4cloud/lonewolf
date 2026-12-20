@@ -71,7 +71,15 @@ def stats(session, run_id=None):
 def main():
     parser = argparse.ArgumentParser()
     cmds = parser.add_subparsers(dest="action", required=True)
-    batch = cmds.add_parser("run")
+    batch = cmds.add_parser("run", allow_abbrev=False)
+    batch.add_argument(
+        "--live-llm",
+        action="store_true",
+        help="使用标准模型处理授权材料，会外送并可能收费",
+    )
+    cmds.add_parser("doctor", allow_abbrev=False).add_argument(
+        "--check-llm", action="store_true", help="探测两阶段模型，会联网且可能收费"
+    )
     batch.add_argument("--session", choices=["morning", "close"], default="close")
     batch.add_argument("--version", type=int, default=1)
     cmds.add_parser("m1b-demo")
@@ -95,6 +103,27 @@ def main():
     rollback.add_argument("version")
     rollback.add_argument("--baseline", required=True)
     args = parser.parse_args()
+    if args.action == "doctor" or (args.action == "run" and args.live_llm):
+        from backend.adapters.live_config import load_live
+
+        try:
+            config = load_live(print)
+            if config is None:
+                parser.error("配置检查失败，已停止")
+            if args.action == "doctor":
+                if args.check_llm:
+                    from backend.adapters.live import probe
+
+                    if not probe(config):
+                        parser.exit(1)
+            else:
+                run = execute(
+                    session_type=args.session, report_version=args.version, live=config
+                )
+                print(f"报告位于数据目录 reports/{run.run_id}.html")
+        except Exception:
+            parser.error("本地执行失败，请核对目录、依赖、账本及批次参数")
+        return
     if args.action in ("mcp", "diagnose", "propose", "approve", "rollback"):
         import os
 
