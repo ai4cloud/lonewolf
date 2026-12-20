@@ -1,0 +1,248 @@
+"""Join the closing dependencies and freeze one common input before either arm."""
+
+import json
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+
+from sqlmodel import select
+
+from backend.adapters.market import Gap, fetch, normalize, publish, reject, risk_batch
+from backend.ledger import settle
+from backend.pipeline.technical import features, rank
+from backend.store import Event, Observation, Run, Snapshot, SourceDay, dump, uid
+
+
+def recover(session, run, events):
+    """Carry a delayed close forward without researching the same posts twice."""
+    last = session.exec(
+        select(Run)
+        .where(
+            Run.run_date == run.run_date,
+            Run.session_type == "close",
+            Run.report_version < run.report_version,
+        )
+        .order_by(Run.report_version.desc())
+    ).first()
+    if (
+        not last
+        or last.rules_version != run.rules_version
+        or json.loads(last.coverage_json).get("market_ready") is not False
+    ):
+        return
+    current = {e.cluster_key for e in events}
+    revised = {
+        r.get("topic_id")
+        for e in events
+        for r in json.loads(e.evidence_refs_json)
+        if "topic_id" in r
+    }
+    for previous in session.exec(select(Event).where(Event.run_id == last.run_id)):
+        if previous.cluster_key in current or revised.intersection(
+            json.loads(previous.topic_ids_json)
+        ):
+            continue
+        clone = Event(
+            **(
+                previous.model_dump()
+                | dict(
+                    event_id=uid(), run_id=run.run_id, parent_event_id=previous.event_id
+                )
+            )
+        )
+        session.add(clone)
+        events.append(clone)
+    session.flush()
+
+
+def start(pool, session, ports, day, config):
+    cache = session.get(SourceDay, day) or SourceDay(day=day)
+    session.add(cache)
+    prices = pool.submit(fetch, ports, day, config["market"], cache.daily_limited)
+    risks = None if cache.risks else pool.submit(risk_batch, ports, day, config)
+    return cache, prices, risks
+
+
+def finish(data, session, run, events, config, gaps, jobs):
+    if jobs is None:
+        return dict(
+            reason="盘前增量仅更新事件，未假设开盘成交", cards={}, picks=[], blocked=[]
+        )
+    cache, prices, risks = jobs
+    if risks:
+        rows = risks.result()
+        if rows:
+            cache.risks = dump(rows)
+    try:
+        raw, cache.daily_limited, source = prices.result()
+        if raw is None:
+            raise Gap(source)
+        try:
+            package = normalize(raw, run.run_date, config)
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            raise Gap("marketdb validate 字段异常") from None
+        tickers = set(session.exec(select(Observation.ticker)))
+        for event in events:
+            tickers.update(json.loads(event.tickers_json))
+        current = {
+            x["ticker"] for x in package["bars"] if x["trade_date"] == run.run_date
+        }
+        if any(
+            set(json.loads(e.tickers_json)) - current
+            for e in events
+            if e.status == "RESEARCHED"
+        ):
+            raise Gap("候选标的覆盖不足")
+        with publish(data, package, sorted(tickers)) as market:
+            result = compare(
+                session,
+                run,
+                events,
+                config,
+                gaps,
+                market,
+                json.loads(cache.risks or "{}"),
+                source,
+            )
+            settle(session, market, run.run_date)
+            session.flush()
+        return result
+    except Gap as error:
+        reason = f"{error}，仅事件摘要，暂停技术精选和结算"
+        gaps.append(reason)
+        return dict(reason=reason, cards={}, picks=[], blocked=[])
+
+
+def compare(session, run, events, config, gaps, market, risks, source):
+    day = run.run_date
+    breadth = next(
+        row for row in market["wb_market_breadth_daily"] if row["trade_date"] == day
+    )
+    status = {
+        x["ticker"]: x["status"] for x in market["v_daily"] if x["trade_date"] == day
+    }
+    series = defaultdict(list)
+    for x in market["v_daily_qfq"]:
+        series[x["ticker"]].append(x)
+    items = []
+    cards = {}
+    rejected = {}
+    revoked = {e.cluster_key for e in events if e.event_direction == "NEGATIVE_UPDATE"}
+    for e in events:
+        if e.status != "RESEARCHED" or e.verification_level not in (
+            "VERIFIED_FILING",
+            "CROSS_VERIFIED",
+        ):
+            continue
+        ticker = json.loads(e.tickers_json)[0]
+        risk = risks.get(ticker)
+        bars = series[ticker]
+        reasons = reject(risk, bars, status.get(ticker), config)
+        if e.cluster_key in revoked:
+            reasons.append("同批反证")
+        f = features(bars, config["technical_gate"])
+        if not reasons and not f:
+            reasons = ["有效K线不足"]
+        if reasons:
+            rejected[e.event_id] = dict(risk=risk, reasons=reasons)
+            cards[e.event_id] = "排雷 · " + "、".join(reasons)
+            gaps.append(ticker + " " + cards[e.event_id])
+            continue
+        items.append(
+            dict(
+                ticker=ticker,
+                event_id=e.event_id,
+                verification_level=e.verification_level,
+                evidence=json.loads(e.evidence_refs_json),
+                signal_score=e.signal_score,
+                features=f,
+                bars=bars,
+                risk=risk,
+            )
+        )
+    snapshot = Snapshot(
+        run_id=run.run_id,
+        inputs=dump(
+            dict(
+                day=day,
+                rules_version=run.rules_version,
+                source=source,
+                breadth=breadth,
+                candidates=items,
+                rejected=rejected,
+            )
+        ),
+    )
+    session.add(snapshot)
+    session.flush()
+    frozen = json.loads(snapshot.inputs)["candidates"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = [
+            pool.submit(rank, frozen, breadth["regime"], config, arm) for arm in "AB"
+        ]
+        arms = [task.result() for task in future]
+    terms = config["ledger"] | dict(
+        published_at=run.cutoff,
+        open_time=config["market"]["open_time"],
+        benchmark=config["regime"]["benchmark_index"],
+    )
+    picks = []
+    blocked = []
+    for arm, results in zip("AB", arms, strict=True):
+        for row in results:
+            event_id = row["event_id"]
+            close = row["features"]["close"]
+            session.add(
+                Observation(
+                    run_id=run.run_id,
+                    arm=arm,
+                    day=day,
+                    signal_close=close,
+                    terms=dump(terms),
+                    reasons=dump(row["reasons"]),
+                    **{
+                        k: row[k]
+                        for k in (
+                            "ticker",
+                            "event_id",
+                            "rank",
+                            "pool",
+                            "state",
+                            "ma888_bonus",
+                            "signal_score",
+                            "total_score",
+                            "atr_stop",
+                            "structural_stop",
+                        )
+                    },
+                )
+            )
+            detail = f"{arm}组 {row['pool']} 名次 {row['rank'] or '—'} · {row['state']} +{row['ma888_bonus']} · 总分 {row['total_score']} · {'、'.join(row['reasons'])}"
+            if arm == "A":
+                cards[event_id] = (
+                    f"{day} 收盘 {close} · MA20 {row['features']['ma20']} · MA888 {row['ma888'] or '—'} · 常规止损 {row['atr_stop']} · 结构止损 {row['structural_stop'] or '—'}\n"
+                    + detail
+                )
+                if row["pool"] == "PICK":
+                    picks.append(event_id)
+                if row["pool"] == "BLOCKED":
+                    blocked.append(f"{day} {row['ticker']} {'、'.join(row['reasons'])}")
+            else:
+                cards[event_id] += "\n" + detail
+    macro = {
+        r["ticker"]: r["value"]
+        for r in market["wb_macro_series"]
+        if r["trade_date"] <= day
+    }
+    background = f"{day} {source} · {breadth['regime']} · 沪深300 {breadth['index_close']} / MA20 {breadth['index_ma']} · 全A成交 {breadth['turnover_billion']} 亿元 · 均额比 {breadth['turnover_ratio']} · 封板率 {breadth['seal_rate']} · 涨跌停比 {breadth['limit_ratio']} · 宏观背景 {dump(macro)}"
+    reason = (
+        "无通过来源核验和排雷的精研事件" if not items else "技术规则拦截或展示名额为零"
+    )
+    return dict(
+        background=background,
+        reason=reason,
+        cards=cards,
+        picks=picks,
+        blocked=blocked[
+            : min(2, config["event_filter"]["brief_blocked_highlights_max"])
+        ],
+    )

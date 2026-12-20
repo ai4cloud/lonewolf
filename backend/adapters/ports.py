@@ -62,6 +62,9 @@ def missing(*args):
 
 @dataclass
 class Ports:
+    market: Callable = missing
+    backup: Callable = missing
+    risk_page: Callable = missing
     page: Callable = missing
     sleep: Callable = lambda seconds: None
     http_get: Callable = missing
@@ -79,7 +82,7 @@ class Ports:
 
 def redact(text):
     # Drop entire suspect lines rather than attempt to isolate the secret value.
-    private = r"(?i)https?://|www\.|[?&](sig|token)|\bsk-|bearer|secret|token|password|auth|cookie|api.?key|credential|账号|密钥|私钥|密码|凭据|联系人|电话|微信|邮箱|@|1[3-9]\d{9}|持仓|数量|成本|仓位|股数|买入|\d[\d,.]*\s*股|position|shares?|quantity|cost|contact"
+    private = r"(?i)https?://|www\.|[?&](sig|token)|\bsk-|bearer|secret|token|password|auth|cookie|api.?key|credential|账号|密钥|私钥|密码|凭据|联系人|电话|微信|邮箱|@|1[3-9]\d{9}|(?:我(?:的)?|本人|个人)(?:持仓|买入|持有|持股)|持仓(?:数量|成本|股数|市值|\s*[:：\d])|成本价|持股数|建仓|仓位百分比|仓位\s*[:：为]?\s*[\d.]+\s*[%％成]|[\d.]+\s*[%％成]\s*仓位|my\s+(?:position|shares?|cost)|cost basis|contact"
     return "\n".join(
         "[已隐去]" if re.search(private, line) else line for line in text.splitlines()
     )

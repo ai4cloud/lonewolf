@@ -1,6 +1,7 @@
 """Self-contained local report. User data only enters escaped HTML text."""
 
 import json
+import re
 from html import escape
 
 from sqlmodel import select
@@ -63,10 +64,10 @@ def evidence(refs, ident):
     return "<br>".join(links), "".join(details)
 
 
-def render(session, run, events, cp, gaps, rule):
+def render(session, run, events, cp, gaps, rule, technical=None):
     negatives = [e for e in events if e.event_direction == "NEGATIVE_UPDATE"]
     picks = {}
-    for e in events:
+    for e in [] if technical else events:
         if e.status == "RESEARCHED" and e.verification_level in (
             "VERIFIED_FILING",
             "CROSS_VERIFIED",
@@ -98,17 +99,51 @@ def render(session, run, events, cp, gaps, rule):
         ]
         or ["本批已读材料未见反向变化"]
     )
-    lines.append(f"② 今日精选 {len(picks)} 只（M1a 未做行情/技术筛选，仅事件）")
+    if technical:
+        lookup = {e.event_id: e for e in events}
+        picks = [
+            json.loads(lookup[key].tickers_json)[0]
+            + " · "
+            + lookup[key].fact_summary.replace("\n", " ")[:80]
+            for key in technical["picks"]
+        ]
+        lines.append(f"② 今日精选 {len(picks)} 只")
+        if "background" in technical:
+            lines.append(technical["background"])
+    else:
+        lines.append(f"② 今日精选 {len(picks)} 只（M1a 未做行情/技术筛选，仅事件）")
     reason = "已读材料无硬催化" if not events else "本批无完成精研且通过来源核验的事件"
+    if technical:
+        reason = technical["reason"]
     if not rule["brief_top_picks_max"]:
         reason = "规则将展示名额设为零"
     if cp.gap_note:
         reason += "，存在缺页，无法判断未读范围"
     lines.append("\n".join(picks) or reason)
-    lines += ["③ 重要但被技术规则拦截（技术拦截 M1b 启用）", "④ 采集/解析缺口与待核项"]
+    if technical and "background" not in technical:
+        # A data gap must not bury verified event changes behind an empty list.
+        updates = [
+            e
+            for e in events
+            if e.event_direction == "POSITIVE" and e.status == "RESEARCHED"
+        ]
+        if updates:
+            lines.append("事件摘要（未做技术筛选）")
+            lines.extend(
+                f"{e.tickers_json} {e.verification_level} {e.fact_summary.replace(chr(10), ' ')[:80]}"
+                for e in updates[:5]
+            )
+    if technical:
+        lines += [
+            "③ 重要但被技术规则拦截",
+            *(technical["blocked"] or ["无技术拦截记录"]),
+        ]
+    else:
+        lines.append("③ 重要但被技术规则拦截（技术拦截 M1b 启用）")
+    lines.append("④ 采集/解析缺口与待核项")
     lines.extend(["PENDING_REVIEW " + g for g in gaps] or ["已启用渠道无已知缺口"])
     lines.append(DISCLAIMER)
-    run.brief = "\n".join(lines)
+    run.brief = safe("\n".join(lines))
     report = [
         HEAD,
         f'<main id="{run.run_id}"><h1>LoneWolf · 事件阅读</h1><small>规则 {escape(run.rules_version)} · {run.run_id}</small><section><pre>{escape(run.brief)}</pre></section>',
@@ -140,6 +175,8 @@ def render(session, run, events, cp, gaps, rule):
         report.append(
             f"<small>{e.verification_level} · {e.signal_score} 分 · 署名来源 {e.source_count} · 原始事实 {e.independent_source_count}</small>"
         )
+        if technical and e.event_id in technical["cards"]:
+            report.append("<pre>" + escape(technical["cards"][e.event_id]) + "</pre>")
         if e.parent_event_id:
             report.append(f"<p>关联原事件 {e.parent_event_id}</p>")
         report.append(f"<blockquote>{escape(e.fact_summary)}</blockquote>{links}")
@@ -175,12 +212,18 @@ def render(session, run, events, cp, gaps, rule):
         + controls("batch")
         + '<p>点击导出，复制 JSON 到 <code>lonewolf feedback</code>，回车保存。阅读时间从打开页面算起。</p><button id="export">导出反馈 JSON</button><textarea readonly></textarea></main>'
     )
-    run.html = "".join(
-        report
-        + [
-            "<h2>原始证据</h2>",
-            *appendix,
-            SCRIPT,
-            f"<footer>{DISCLAIMER}</footer></body></html>",
-        ]
+    run.html = safe(
+        "".join(
+            report
+            + [
+                "<h2>原始证据</h2>",
+                *appendix,
+                SCRIPT,
+                f"<footer>{DISCLAIMER}</footer></body></html>",
+            ]
+        )
     )
+
+
+def safe(text):
+    return re.sub(r"(?i)https?://[^\s<>]+", "[链接已隐去]", text)

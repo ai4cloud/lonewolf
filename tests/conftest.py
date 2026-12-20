@@ -18,6 +18,8 @@ def data(tmp_path, monkeypatch):
         pytest.fail("禁止外联")
 
     monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
+    monkeypatch.setattr(socket.socket, "sendto", forbidden)
     monkeypatch.setattr(socket, "getaddrinfo", forbidden)
     monkeypatch.setenv("LONEWOLF_DATA_DIR", str(tmp_path / "private"))
     return Data()

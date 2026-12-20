@@ -58,6 +58,11 @@ class Data:
             connection.execute("PRAGMA foreign_keys=ON")
 
         SQLModel.metadata.create_all(self.engine)
+        with self.engine.begin() as conn:
+            for operation in ("update", "delete"):
+                conn.exec_driver_sql(f"""create trigger if not exists freeze_snapshot_{operation}
+                    before {operation} on snapshot begin
+                    select raise(abort, 'immutable candidate snapshot'); end""")
 
     def path(self, relative):
         p = self.root / relative
@@ -93,6 +98,49 @@ class Run(SQLModel, table=True):
     brief: str = ""
     html: str = ""
     notification: str = "LOCAL"
+
+
+class SourceDay(SQLModel, table=True):
+    day: str = Field(primary_key=True)
+    daily_limited: bool = False
+    risks: str | None = None
+
+
+class Snapshot(SQLModel, table=True):
+    run_id: str = Field(primary_key=True, foreign_key="pipeline_runs.run_id")
+    inputs: str
+
+
+class Observation(SQLModel, table=True):
+    run_id: str = Field(primary_key=True, foreign_key="pipeline_runs.run_id")
+    arm: str = Field(primary_key=True)
+    event_id: str = Field(primary_key=True, foreign_key="extracted_events.event_id")
+    ticker: str
+    day: str
+    rank: int | None
+    pool: str
+    reasons: str
+    state: str
+    signal_score: float
+    ma888_bonus: int
+    total_score: float
+    atr_stop: float
+    structural_stop: float | None
+    signal_close: float
+    next_open: float | None = None
+    execution: str = "WAITING"
+    terms: str
+
+
+class Settlement(SQLModel, table=True):
+    run_id: str = Field(primary_key=True)
+    arm: str = Field(primary_key=True)
+    event_id: str = Field(primary_key=True)
+    horizon: int = Field(primary_key=True)
+    as_of: str
+    status: str
+    close_metrics: str
+    open_metrics: str
 
 
 class Checkpoint(SQLModel, table=True):
