@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
-import yaml
 from sqlalchemy import URL, UniqueConstraint, event
 from sqlalchemy.pool import NullPool
 from sqlmodel import Field, SQLModel, create_engine
@@ -13,8 +12,10 @@ from sqlmodel import Field, SQLModel, create_engine
 PROJECT = Path(__file__).resolve().parents[1]
 
 
-def rules():
-    return yaml.safe_load((PROJECT / "config/rules.yaml").read_text())
+def rules(version=None):
+    from backend.evolution.history import historical, load
+
+    return historical(version) if version else load()[0]
 
 
 def dump(value):

@@ -2,7 +2,18 @@
 name = "lonewolf"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
-dependencies = ["duckdb==1.2.1", "fastapi==0.115.12", "uvicorn==0.34.0", "sqlmodel>=0.0.22", "pydantic>=2.10,<3", "pyyaml>=6", "openpyxl>=3.1", "pymupdf>=1.25,<1.27", "defusedxml>=0.7"]
+dependencies = [
+    "duckdb==1.2.1",
+    "fastapi==0.115.12",
+    "uvicorn==0.34.0",
+    "sqlmodel>=0.0.22",
+    "pydantic>=2.10,<3",
+    "pyyaml>=6",
+    "openpyxl>=3.1",
+    "pymupdf>=1.25,<1.27",
+    "defusedxml>=0.7",
+    "mcp==1.30.0",
+]
 
 [project.scripts]
 lonewolf = "backend.cli:main"

@@ -104,7 +104,7 @@ def chart(s, data, ticker, run):
             )
         )
     )
-    cfg = rules()["technical_gate"]
+    cfg = rules(run.rules_version)["technical_gate"]
     setup = cfg["ma888_setup"]
     sums = [Decimal(0)]
     points = []

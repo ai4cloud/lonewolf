@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Evolution } from "./Evolution";
 import { Room } from "./Room";
 import { Book } from "./Book";
 import { Portfolio } from "./Portfolio";
@@ -52,6 +53,7 @@ const pages = [
   "持仓与体检",
   "A/B 账本",
   "阅读效率",
+  "进化诊断",
 ];
 export function App({ draw }: { draw: Draw }) {
   const [page, go] = useState(0);
@@ -85,7 +87,7 @@ export function App({ draw }: { draw: Draw }) {
               <>
                 <div className="flex flex-wrap gap-3 items-center justify-between">
                   <h1>{pages[page]}</h1>
-                  {!!run && (
+                  {!!run && page !== 5 && (
                     <select
                       aria-label="批次"
                       value={run}
@@ -102,7 +104,9 @@ export function App({ draw }: { draw: Draw }) {
                   )}
                 </div>
                 <div key={run}>
-                  {page === 2 ? (
+                  {page === 5 ? (
+                    <Evolution />
+                  ) : page === 2 ? (
                     <Portfolio run={run} />
                   ) : page === 4 ? (
                     <Stats />
