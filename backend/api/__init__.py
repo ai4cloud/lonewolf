@@ -112,7 +112,7 @@ def create_app():
             response = JSONResponse({"detail": "仅限本机同源访问"}, 403)
         elif (
             request.method in ("POST", "PUT")
-            and request.headers.get("content-type", "").split(";")[0]
+            and request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             != "application/json"
         ):
             response = invalid()

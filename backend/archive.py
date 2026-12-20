@@ -80,7 +80,7 @@ def restore(data, name, target):
         or data.root.is_relative_to(dest)
         or any((p / DB).exists() or (p / MARKET).exists() for p in dest.parents)
         or dest.exists()
-        and any(dest.iterdir())
+        and (not dest.is_dir() or any(dest.iterdir()))
     ):
         raise ValueError
     manifest = json.loads(safe_path(src / "manifest.json").read_text())
@@ -123,7 +123,7 @@ def restore(data, name, target):
             }
             if expected != set(files) - {DB, MARKET}:
                 raise ValueError
-        if dest.exists() and any(dest.iterdir()):
+        if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
             raise ValueError
         stage.rename(dest)
     return manifest

@@ -1,9 +1,10 @@
 """Web projections. Each request reads one published market generation."""
 
+import hashlib
 import json
 from collections import defaultdict
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 from sqlmodel import select
 
@@ -28,7 +29,7 @@ def prices(data, tickers):
     if data.path("market.duckdb.wal").exists():
         raise ValueError
     if not data.path("market.duckdb").exists() or not tickers:
-        return {"v_daily_qfq": [], "v_daily": []}
+        return {"v_daily_qfq": [], "v_daily": [], "wb_index_daily": [], "missing": True}
     try:
         import duckdb
     except ImportError:
@@ -73,21 +74,23 @@ def project(s, run):
     )
 
 
+STOP_KEYS = ("atr_stop", "structural_stop")
+
+
 def signal(obs, bars):
-    reference = next((b for b in bars if b["trade_date"] == obs.day), None)
-    ratio = dec(reference["close"]) / dec(obs.signal_close) if reference else None
-    return dict(
-        day=obs.day,
-        state=obs.state,
-        event_id=obs.event_id,
-        **{
-            key: float(dec(value) * ratio) if ratio and value is not None else None
-            for key, value in [
-                ("atr_stop", obs.atr_stop),
-                ("structural_stop", obs.structural_stop),
-            ]
-        },
-    )
+    reference = next((b for b in bars if b["trade_date"] == obs["day"]), None)
+    result = dict(day=obs["day"], state=obs["state"], event_id=obs["event_id"])
+    # Multiply before dividing. Keep more precision than two binary64 inputs
+    # together so an exact boundary isn't rounded to the displayed price.
+    with localcontext() as ctx:
+        ctx.prec = 50
+        for key in STOP_KEYS:
+            result[key] = (
+                dec(obs[key]) * dec(reference["close"]) / dec(obs["signal_close"])
+                if reference and obs[key] is not None
+                else None
+            )
+    return result
 
 
 def chart(s, data, ticker, run):
@@ -126,7 +129,9 @@ def chart(s, data, ticker, run):
         )
     return dict(
         points=json.loads(json.dumps(points, default=float)),
-        signals=[signal(o, bars) for o in selected],
+        signals=json.loads(
+            json.dumps([signal(o.model_dump(), bars) for o in selected], default=float)
+        ),
     )
 
 
@@ -186,16 +191,52 @@ def book(s, run):
     )
 
 
-def checkup(s, data, run):
-    saved = s.get(Health, run.run_id)
-    if saved:
-        return json.loads(saved.result)
+def health_inputs(s, data, run):
+    """Read once under the request's SQLite transaction and one market connection."""
     cfg = rules()
-    gate = cfg["technical_gate"]
-    rule = cfg["event_filter"]
     day = run.run_date
-    holdings = [p for p in portfolio(s, day)["positions"] if p["quantity"]]
-    market = prices(data, [p["ticker"] for p in holdings])
+    book = portfolio(s, day)
+    for trade in book["trades"]:
+        for field in ("price", "fee"):
+            trade[field] = format((dec(trade[field]) or Decimal(0)).normalize(), "f")
+    holdings = [p for p in book["positions"] if p["quantity"]]
+    tickers = {p["ticker"] for p in holdings}
+    market = prices(data, sorted(tickers))
+    benchmark = cfg["regime"]["benchmark_index"]
+    calendar = sorted(
+        {
+            row["trade_date"]
+            for row in market.get("wb_index_daily", [])
+            if row["ticker"] == benchmark
+        }
+    )
+    # A later publication can establish coverage, never add future sessions.
+    covers_end = bool(calendar and calendar[-1] >= day)
+    trading_days = [
+        d for d in calendar if d < day or d == day and run.session_type == "close"
+    ]
+    calendar_start = calendar[0] if calendar and calendar[0] <= day else None
+    bars = defaultdict(list)
+    latest = {}
+
+    def eligible(row):
+        d = row["trade_date"]
+        return row["ticker"] in tickers and (
+            d < day or d == day and run.session_type == "close"
+        )
+
+    # Both read paths return rows ordered by date and ticker.
+    for row in market["v_daily_qfq"]:
+        if eligible(row):
+            bars[row["ticker"]].append(
+                {k: row.get(k) for k in ("trade_date", "close", "factor")}
+            )
+    for row in market["v_daily"]:
+        if eligible(row):
+            latest[row["ticker"]] = {
+                k: row.get(k) for k in ("trade_date", "status", "factor", "close")
+            }
+
     risk_day = s.exec(
         select(SourceDay)
         .where(SourceDay.day <= day, SourceDay.risks.is_not(None))
@@ -204,93 +245,131 @@ def checkup(s, data, run):
     risks = json.loads(risk_day.risks) if risk_day else {}
     negatives = defaultdict(list)
     for event in s.exec(
-        select(Event).where(
-            Event.run_id == run.run_id, Event.event_direction == "NEGATIVE_UPDATE"
-        )
+        select(Event)
+        .where(Event.run_id == run.run_id, Event.event_direction == "NEGATIVE_UPDATE")
+        .order_by(Event.event_id)
     ):
-        for t in json.loads(event.tickers_json):
-            negatives[t].append(dict(event_id=event.event_id, text=event.fact_summary))
-    result = []
-    for p in holdings:
-        t = p["ticker"]
-        alerts = ["NEGATIVE_UPDATE"] if negatives[t] else []
-        bars = [
-            x
-            for x in market["v_daily_qfq"]
-            if x["ticker"] == t
-            and (
-                x["trade_date"] < day
-                or x["trade_date"] == day
-                and run.session_type == "close"
+        for ticker in json.loads(event.tickers_json):
+            negatives[ticker].append(
+                dict(event_id=event.event_id, text=event.fact_summary)
             )
-        ]
-        current = bars[-1] if bars else {}
-        close = current.get("close")
-        event = s.get(Event, p["event_id"]) if p["event_id"] else None
+    items = []
+    for position in holdings:
+        t = position["ticker"]
+        event = s.get(Event, position["event_id"]) if position["event_id"] else None
         obs = s.get(Observation, (event.run_id, "A", event.event_id)) if event else None
-        stops = signal(obs, bars) if obs else {}
-        if (
-            close is None
-            or run.session_type == "close"
-            and current["trade_date"] != day
-        ):
-            alerts.append("行情待核")
-        if stops.get("atr_stop") is None:
-            alerts.append("无可比信号止损")
-        for key in ("atr_stop", "structural_stop"):
-            if (
-                close is not None
-                and stops.get(key) is not None
-                and dec(close) <= dec(stops[key])
-            ):
-                alerts.append(key)
-        risk = risks.get(t)
-        if not risk or risk_day.day < day:
-            alerts.append("风险数据待核")
-        raw = [
-            r
-            for r in market["v_daily"]
-            if r["ticker"] == t
-            and (
-                r["trade_date"] < day
-                or run.session_type == "close"
-                and r["trade_date"] == day
-            )
-        ]
-        if (
-            raw
-            and raw[-1]["status"] in ("SUSPENDED", "DELISTED")
-            or risk
-            and risk["trading"] == "SUSPENDED"
-        ):
-            alerts.append("停牌或退市")
-        if risk:
-            if risk["st"] != "NORMAL":
-                alerts.append(risk["st"])
-            until = (
-                date.fromisoformat(day) + timedelta(days=rule["risk_window_days"])
-            ).isoformat()
-            if sum(
-                dec(x["pct"]) for x in risk["unlocks"] if day < x["day"] <= until
-            ) > dec(rule["max_unlock_ratio_30d_pct"]):
-                alerts.append("解禁超限")
-        age = (date.fromisoformat(day) - date.fromisoformat(p["since"])).days
-        if age > gate["time_invalidation_days"]:
-            alerts.append("持仓超期")
-        result.append(
+        items.append(
             dict(
-                **p,
-                alerts=alerts,
+                position=position,
                 negative=negatives[t],
-                stops=stops,
-                age=age,
-                close=close,
-                price_day=current.get("trade_date"),
-                risk_day=risk_day.day if risk_day else None,
+                risk=risks.get(t),
+                bars=bars[t],
+                raw=latest.get(t),
+                observation=obs.model_dump(
+                    include={"day", "state", "event_id", "signal_close", *STOP_KEYS}
+                )
+                if obs
+                else None,
             )
         )
+    return dict(
+        schema=1,
+        run_id=run.run_id,
+        day=day,
+        session=run.session_type,
+        trades=book["trades"],
+        items=items,
+        risk_day=risk_day.day if risk_day else None,
+        market_missing=market.get("missing", False),
+        benchmark=benchmark,
+        calendar=trading_days,
+        calendar_start=calendar_start,
+        covers_end=covers_end,
+        rules_version=cfg["version"],
+        max_age=cfg["technical_gate"]["time_invalidation_days"],
+        risk_window=cfg["event_filter"]["risk_window_days"],
+        unlock_limit=cfg["event_filter"]["max_unlock_ratio_30d_pct"],
+    )
+
+
+def examine(inputs, item):
+    day = inputs["day"]
+    close_session = inputs["session"] == "close"
+    position = item["position"]
+    since = position["since"]
+    start = inputs["calendar_start"]
+    age = None
+    if inputs["covers_end"] and start and start <= since:
+        age = sum(d > since for d in inputs["calendar"])
+    alerts = ["NEGATIVE_UPDATE"] if item["negative"] else []
+    bars = item["bars"]
+    current = bars[-1] if bars else {}
+    close = current.get("close")
+    obs = item["observation"]
+    stops = signal(obs, bars) if obs else {}
+    if age is None or close is None or close_session and current["trade_date"] != day:
+        alerts.append("行情待核")
+    if stops.get("atr_stop") is None:
+        alerts.append("无可比信号止损")
+    for key in STOP_KEYS:
+        if (
+            close is not None
+            and stops.get(key) is not None
+            and dec(close) <= stops[key]
+        ):
+            alerts.append(key)
+    risk = item["risk"]
+    if not risk or inputs["risk_day"] < day:
+        alerts.append("风险数据待核")
+    raw = item["raw"]
+    if (
+        raw
+        and raw["status"] in ("SUSPENDED", "DELISTED")
+        or risk
+        and risk["trading"] == "SUSPENDED"
+    ):
+        alerts.append("停牌或退市")
+    if risk:
+        if risk["st"] != "NORMAL":
+            alerts.append(risk["st"])
+        until = (
+            date.fromisoformat(day) + timedelta(days=inputs["risk_window"])
+        ).isoformat()
+        if sum(dec(x["pct"]) for x in risk["unlocks"] if day < x["day"] <= until) > dec(
+            inputs["unlock_limit"]
+        ):
+            alerts.append("解禁超限")
+    if age is not None and age > inputs["max_age"]:
+        alerts.append("持仓超期")
+    return dict(
+        **position,
+        alerts=alerts,
+        negative=item["negative"],
+        stops=stops,
+        age=age,
+        close=close,
+        price_day=current.get("trade_date"),
+        risk_day=inputs["risk_day"],
+    )
+
+
+def checkup(s, data, run):
+    inputs = health_inputs(s, data, run)
+    fingerprint = hashlib.sha256(dump(inputs).encode()).hexdigest()
+    saved = s.get(Health, run.run_id)
+    if saved and saved.input_fingerprint == fingerprint:
+        return json.loads(saved.result)
+    result = [examine(inputs, item) for item in inputs["items"]]
     result.sort(key=lambda p: not p["negative"])
-    report = dict(run_id=run.run_id, rules_version=cfg["version"], items=result)
-    s.add(Health(run_id=run.run_id, result=dump(report)))
+    report = dict(
+        run_id=run.run_id, rules_version=inputs["rules_version"], items=result
+    )
+    payload = json.dumps(
+        report, ensure_ascii=False, sort_keys=True, default=float, allow_nan=False
+    )
+    saved = saved or Health(run_id=run.run_id)
+    saved.result = payload
+    saved.input_fingerprint = fingerprint
+    s.add(saved)
     s.commit()
-    return report
+    return json.loads(payload)

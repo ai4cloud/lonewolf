@@ -79,6 +79,20 @@ class Data:
 
         SQLModel.metadata.create_all(self.engine)
         with self.engine.begin() as conn:
+            # create_all leaves pre-fingerprint Health tables untouched. A NULL
+            # fingerprint forces a refresh on first use, including restored backups.
+            def needs_upgrade():
+                return not any(
+                    row[1] == "input_fingerprint"
+                    for row in conn.exec_driver_sql("pragma table_info(health)")
+                )
+
+            if needs_upgrade():
+                conn.exec_driver_sql("begin immediate")
+                if needs_upgrade():
+                    conn.exec_driver_sql(
+                        "alter table health add column input_fingerprint varchar"
+                    )
             for operation in ("update", "delete"):
                 conn.exec_driver_sql(f"""create trigger if not exists freeze_snapshot_{operation}
                     before {operation} on snapshot begin
@@ -337,3 +351,4 @@ class Trade(SQLModel, table=True):
 class Health(SQLModel, table=True):
     run_id: str = Field(primary_key=True, foreign_key="pipeline_runs.run_id")
     result: str
+    input_fingerprint: str | None = None

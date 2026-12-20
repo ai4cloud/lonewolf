@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Load, api, fmt } from "./api";
 const names: Record<string, string> = {
   BUY: "买入",
@@ -26,13 +26,13 @@ type Position = {
 type Report = {
   items: {
     ticker: string;
-    age: number;
-    price_day: string;
-    risk_day: string;
-    close: number;
+    age: number | null;
+    price_day: string | null;
+    risk_day: string | null;
+    close: number | null;
     alerts: string[];
     negative: { text: string }[];
-    stops: { atr_stop?: number; structural_stop?: number };
+    stops: { atr_stop?: number | null; structural_stop?: number | null };
   }[];
 };
 const labels: Record<string, string> = {
@@ -46,21 +46,26 @@ export function Portfolio({ run }: { run: string }) {
   const [version, bump] = useState(0);
   const [report, show] = useState<Report>();
   const [busy, lock] = useState(false);
+  const generation = useRef(0);
   async function operate(task: () => Promise<unknown>, health = false) {
+    const current = ++generation.current;
     lock(true);
     tell("处理中…");
     try {
       const result = await task();
+      if (current !== generation.current) return;
       if (health) show(result as Report);
       else {
+        show(undefined);
         bump((v) => v + 1);
         edit(undefined);
       }
       tell(health ? "已读取本批体检" : "流水已保存");
     } catch {
-      tell("操作失败，请核对输入、日期顺序与可用余量");
+      if (current === generation.current)
+        tell("操作失败，请核对输入、日期顺序与可用余量");
     } finally {
-      lock(false);
+      if (current === generation.current) lock(false);
     }
   }
   return (
@@ -75,14 +80,16 @@ export function Portfolio({ run }: { run: string }) {
         >
           生成或回看本批体检
         </button>
-        <small>首次生成后封存，修订流水请使用新批次</small>
+        <small>
+          按截至本批日期的最新流水体检。输入不变时复用结果，修订后可在同批重新体检。
+        </small>
         <strong role="status">{message}</strong>
       </section>
       {report && !report.items.length && <p>本批无未平仓记录</p>}
       {report?.items.map((p) => (
         <article key={p.ticker}>
           <h3>
-            {p.ticker} · 持有 {p.age} 天
+            {p.ticker} · 持有 {p.age ?? "待核"} 交易日
           </h3>
           <strong>
             {p.alerts.map((a) => labels[a] || a).join(" / ") || "未触发预警"}

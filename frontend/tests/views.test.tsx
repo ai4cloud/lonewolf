@@ -204,3 +204,130 @@ test("请求未返回时显示加载状态", async () => {
   await show();
   expect(host.textContent).toContain("正在读取本地记录");
 });
+
+const buy = {
+  id: 1,
+  day: "2026-12-18",
+  ticker: "000002",
+  action: "BUY",
+  price: "10",
+  fee: "1",
+  quantity: 100,
+  event_id: null,
+};
+function answer(body: unknown) {
+  return { ok: true, json: async () => body };
+}
+async function submitForm(index: number) {
+  const form = host.querySelectorAll("form")[index];
+  if (index === 0) {
+    form.querySelector<HTMLInputElement>('[name="day"]')!.value = buy.day;
+    form.querySelector<HTMLInputElement>('[name="ticker"]')!.value = buy.ticker;
+    form.querySelector<HTMLInputElement>('[name="price"]')!.value = buy.price;
+    form.querySelector<HTMLInputElement>('[name="event_id"]')!.value =
+      "a".repeat(32);
+  } else form.querySelector("textarea")!.value = JSON.stringify([buy]);
+  await act(async () => {
+    form.dispatchEvent(
+      new Event("submit", { bubbles: true, cancelable: true })
+    );
+  });
+}
+
+test.each(["新增", "编辑", "删除", "导入"])(
+  "%s成功清空旧报告，允许同批重查",
+  async (mode) => {
+    await show();
+    request.mockResolvedValueOnce(answer({ positions: [], trades: [buy] }));
+    await click("持仓与体检");
+    await click("生成或回看");
+    expect(host.textContent).toContain("订单撤销");
+    request.mockResolvedValueOnce(answer({}));
+    if (mode === "删除") {
+      vi.spyOn(window, "confirm").mockReturnValue(true);
+      await click("删除");
+    } else {
+      if (mode === "编辑") await click("编辑");
+      await submitForm(mode === "导入" ? 1 : 0);
+    }
+    expect(host.textContent).toContain("流水已保存");
+    expect(host.textContent).not.toContain("订单撤销");
+    expect(host.textContent).toContain("重新体检");
+    request.mockResolvedValueOnce(
+      answer({
+        items:
+          mode === "删除"
+            ? []
+            : [
+                {
+                  ticker: "000002",
+                  age: 0,
+                  alerts: [
+                    "NEGATIVE_UPDATE",
+                    "atr_stop",
+                    "structural_stop",
+                    "*ST",
+                    "停牌或退市",
+                    "解禁超限",
+                  ],
+                  negative: [{ text: "订单取消" }],
+                  stops: {},
+                },
+              ],
+      })
+    );
+    await click("生成或回看");
+    if (mode === "删除") expect(host.textContent).toContain("本批无未平仓记录");
+    else
+      for (const text of [
+        "000002",
+        "持有 0 交易日",
+        "订单取消",
+        "ATR 止损触发",
+        "结构止损触发",
+        "*ST",
+        "停牌",
+        "解禁超限",
+      ])
+        expect(host.textContent).toContain(text);
+  }
+);
+
+test("未覆盖日历时显示待核交易日", async () => {
+  await show();
+  await click("持仓与体检");
+  request.mockResolvedValueOnce(
+    answer({
+      items: [
+        {
+          ticker: "000001",
+          age: null,
+          alerts: ["行情待核"],
+          negative: [],
+          stops: {},
+        },
+      ],
+    })
+  );
+  await click("生成或回看");
+  expect(host.textContent).toContain("持有 待核 交易日");
+});
+
+test("保存期间先发的体检迟到时不回填旧报告", async () => {
+  await show();
+  await click("持仓与体检");
+  let resolve!: (r: ReturnType<typeof answer>) => void;
+  request.mockImplementationOnce(
+    () =>
+      new Promise((done) => {
+        resolve = done;
+      })
+  );
+  await click("生成或回看");
+  request.mockResolvedValueOnce(answer({}));
+  await submitForm(0);
+  expect(host.textContent).toContain("流水已保存");
+  await act(async () => resolve(answer(sources["runs/r/health"])));
+  expect(host.textContent).not.toContain("订单撤销");
+  expect(host.textContent).toContain("流水已保存");
+});

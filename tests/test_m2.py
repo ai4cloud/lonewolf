@@ -16,7 +16,7 @@ from backend.adapters.ports import Ports, Settings
 from backend.api import create_app
 from backend.archive import backup, restore
 from backend.cli import main
-from backend.demo import DAY, bar, market, risk
+from backend.demo import DAY, bar, dates, market, risk
 from backend.pipeline import execute
 from backend.pipeline.batch import blocked_order
 from backend.store import (
@@ -28,6 +28,7 @@ from backend.store import (
     Run,
     Settlement,
     Snapshot,
+    SourceDay,
     Trade,
     rules,
 )
@@ -274,8 +275,10 @@ def test_m206_actions(client, close_price, alerts):
     assert check == health(client, first) and len(rows(Health)) == 1
     assert health(client, morning())["items"][0]["alerts"][0] == "NEGATIVE_UPDATE"
     day = "2027-01-04"
-    raw["index_daily"].append(
-        dict(trade_date=day, ticker="000300.SH", open=100, close=100)
+    # Keep the original overdue assertion with eleven actual benchmark sessions.
+    raw["index_daily"].extend(
+        dict(trade_date=d, ticker="000300.SH", open=100, close=100)
+        for d in dates(day, 11)
     )
     raw["bars"].extend([bar(day, "000001", close_price, factor=2), bar(day, "000002")])
     run = execute(
@@ -296,6 +299,7 @@ def test_m206_actions(client, close_price, alerts):
         ),
     )
     item = health(client, run)["items"][0]
+    assert item["age"] == 11
     assert item["stops"]["atr_stop"] == pytest.approx(event.atr_stop / 2)
     assert item["alerts"] == alerts + ["停牌或退市", "*ST", "解禁超限", "持仓超期"]
 
@@ -541,3 +545,342 @@ def test_m208_tamper(data, tmp_path):
         with pytest.raises(ValueError):
             restore(data, "safe", tmp_path / "new")
     assert not (tmp_path / "outside").exists()
+
+
+# M2 re-review. The database is synthetic, the requests use the actual ASGI routes.
+def sample_run(day=DAY, session_type="close"):
+    run = Run(
+        run_date=day,
+        cutoff=day
+        + ("T17:30:00+08:00" if session_type == "close" else "T08:30:00+08:00"),
+        session_type=session_type,
+        report_version=1,
+        rules_version="test",
+    )
+    put(Run(**run.model_dump()))
+    return run
+
+
+def synthetic_event(run, direction):
+    event = Event(
+        run_id=run.run_id,
+        rules_version="test",
+        created_at=run.cutoff,
+        cluster_key="000002",
+        event_direction=direction,
+        category="major_order",
+        tickers_json='["000002"]',
+        fact_summary="订单取消" if direction == "NEGATIVE_UPDATE" else "订单",
+        verification_level="VERIFIED_FILING",
+        independent_source_count=1,
+        source_count=1,
+        source_keys_json="[]",
+        topic_ids_json="[]",
+        announcement_ids_json="[]",
+        evidence_refs_json="[]",
+        signal_score=90,
+        status="RESEARCHED",
+    )
+    put(Event(**event.model_dump()))
+    return event.event_id
+
+
+def linked_buy(day, price=100, atr=92, structural=95):
+    run = sample_run(day)
+    event_id = synthetic_event(run, "POSITIVE")
+    put(
+        Observation(
+            run_id=run.run_id,
+            event_id=event_id,
+            ticker="000002",
+            arm="A",
+            day=day,
+            pool="PICK",
+            reasons="[]",
+            state="MA888_APPROACHING",
+            signal_score=90,
+            ma888_bonus=10,
+            total_score=100,
+            atr_stop=atr,
+            structural_stop=structural,
+            signal_close=price,
+            terms="{}",
+        )
+    )
+    return BUY | dict(ticker="000002", event_id=event_id, day=day)
+
+
+def watch_risk():
+    return risk() | dict(
+        st="*ST", trading="SUSPENDED", unlocks=[dict(day="2026-12-25", pct=8)]
+    )
+
+
+def publish_prices(data, raw):
+    with publish(data, normalize(raw, DAY, rules()), []):
+        pass
+
+
+@pytest.mark.parametrize("mode", ["add", "import", "link", "delete"])
+def test_m206_review_revise(client, data, mode):
+    trade = linked_buy("2026-12-17")
+    run = sample_run()
+    synthetic_event(run, "NEGATIVE_UPDATE")
+    put(SourceDay(day=DAY, risks=json.dumps({"000002": watch_risk()})))
+    raw = market(DAY, n=25)
+    raw["bars"][-1] = bar(DAY, "000002", 40, factor=2)
+    publish_prices(data, raw)
+    if mode == "import":
+        assert client.post("/api/trades", json=BUY).is_success
+    if mode in ("link", "delete"):
+        assert client.post("/api/trades", json=trade | dict(event_id=None)).is_success
+    before = health(client, run)["items"]
+    assert len(before) == (0 if mode == "add" else 1)
+    if mode == "delete":
+        assert client.delete("/api/trades/1").is_success
+        assert health(client, run)["items"] == []
+        return
+    if mode == "import":
+        res = client.post("/api/import", json=[trade])
+    elif mode == "link":
+        assert "无可比信号止损" in before[0]["alerts"]
+        res = client.put("/api/trades/1", json=trade)
+    else:
+        res = client.post("/api/trades", json=trade)
+    assert res.is_success
+    items = health(client, run)["items"]
+    assert [p["ticker"] for p in items] == (
+        ["000002", "000001"] if mode == "import" else ["000002"]
+    )
+    assert items[0]["negative"][0]["text"] == "订单取消"
+    assert items[0]["alerts"] == [
+        "NEGATIVE_UPDATE",
+        "atr_stop",
+        "structural_stop",
+        "停牌或退市",
+        "*ST",
+        "解禁超限",
+    ]
+    assert len(rows(Health)) == 1
+
+
+def forbid_health_writes(data):
+    with data.engine.begin() as db:
+        for op in ("insert", "update", "delete"):
+            db.exec_driver_sql(
+                f"create trigger forbid_{op} before {op} on health begin select raise(abort,'unexpected write'); end"
+            )
+
+
+def test_m206_review_no_write(client, data):
+    run = sample_run()
+    assert client.post("/api/trades", json=BUY).is_success
+    one = health(client, run)
+    forbid_health_writes(data)
+    assert client.post("/api/trades", json=BUY | dict(day="2026-12-21")).is_success
+    assert client.put(
+        "/api/trades/1", json=BUY | dict(price="10.00", fee="1.00")
+    ).is_success
+    assert health(client, run) == one and len(rows(Health)) == 1
+    assert len(rows(Health)[0].input_fingerprint) == 64
+
+
+def test_m206_review_risk_coverage(client, data):
+    run = sample_run()
+    assert client.post("/api/trades", json=BUY).is_success
+    cached = {"000001": watch_risk()}
+    put(SourceDay(day="2026-12-17", risks=json.dumps(cached)))
+    first = health(client, run)["items"][0]
+    assert first["risk_day"] == "2026-12-17" and "风险数据待核" in first["alerts"]
+    put(SourceDay(day=DAY, risks=json.dumps(cached)))
+    updated = health(client, run)["items"][0]
+    assert updated["risk_day"] == DAY and "风险数据待核" not in updated["alerts"]
+    assert "*ST" in updated["alerts"]
+    with data.engine.begin() as db:
+        db.exec_driver_sql("update sourceday set risks=null where day=?", (DAY,))
+    assert health(client, run)["items"] == [first]
+
+
+def test_m206_review_reprice_stops(client, data):
+    trade = linked_buy("2026-12-17")
+    run = sample_run()
+    assert client.post("/api/trades", json=trade).is_success
+    raw = market(DAY, n=25)
+    raw["bars"][-1] = bar(DAY, "000002", 47, factor=2)
+    publish_prices(data, raw)
+    one = health(client, run)["items"][0]
+    assert one["stops"]["atr_stop"] == 46 and one["alerts"] == [
+        "structural_stop",
+        "风险数据待核",
+    ]
+    raw["bars"][-2]["factor"] = 1.1
+    publish_prices(data, raw)
+    two = health(client, run)["items"][0]
+    assert two["close"] == one["close"] == 47
+    assert two["stops"]["atr_stop"] == pytest.approx(50.6)
+    assert two["alerts"] == ["atr_stop", "structural_stop", "风险数据待核"]
+
+
+@pytest.mark.parametrize("part", ["risk", "price", "factor", "calendar"])
+def test_m206_review_changes(client, data, part):
+    run = sample_run()
+    raw = market(DAY, n=25)
+    missing = raw["index_daily"].pop(-2)
+    publish_prices(data, raw)
+    assert client.post("/api/trades", json=BUY | dict(day="2026-12-16")).is_success
+    put(SourceDay(day=DAY, risks=json.dumps({"000001": risk()})))
+    one = health(client, run)["items"][0]
+    saved = rows(Health)[0]
+    if part == "risk":
+        with data.engine.begin() as db:
+            db.exec_driver_sql(
+                "update sourceday set risks=?", (json.dumps({"000001": watch_risk()}),)
+            )
+    else:
+        if part == "calendar":
+            raw["index_daily"].insert(-1, missing)
+        elif part == "price":
+            raw["bars"][24] = bar(DAY, "000001", 107)
+        else:
+            for b in raw["bars"]:
+                b["factor"] = 2
+        publish_prices(data, raw)
+    two = health(client, run)["items"][0]
+    if part == "risk":
+        assert one["alerts"] == ["无可比信号止损"]
+        assert two["alerts"] == ["无可比信号止损", "停牌或退市", "*ST", "解禁超限"]
+    elif part == "calendar":
+        assert (one["age"], two["age"]) == (1, 2)
+    elif part == "price":
+        assert (one["close"], two["close"]) == (102, 107)
+    else:
+        assert one == two
+    assert saved.input_fingerprint != rows(Health)[0].input_fingerprint
+    forbid_health_writes(data)
+    assert health(client, run)["items"] == [two]
+
+
+@pytest.mark.parametrize(
+    ("count", "session_type", "expected"),
+    [
+        (0, "close", 0),
+        (2, "close", 2),
+        (10, "close", 10),
+        (11, "close", 11),
+        (11, "morning", 10),
+        (12, "morning", 11),
+    ],
+)
+def test_m206_review_calendar(client, data, count, session_type, expected):
+    run = sample_run(session_type=session_type)
+    raw = market(DAY, n=45)
+    since = dates(DAY, count + 1)[0]
+    if count == 2:
+        since = "2026-12-01"
+        for row in raw["index_daily"]:
+            if since < row["trade_date"] < "2026-12-17":
+                row["ticker"] = "000905.SH"
+    publish_prices(data, raw)
+    assert client.post("/api/trades", json=BUY | dict(day=since)).is_success
+    item = health(client, run)["items"][0]
+    assert item["age"] == expected
+    assert ("持仓超期" in item["alerts"]) == (expected > 10)
+
+
+@pytest.mark.parametrize("gap", ["absent", "start", "end"])
+def test_m206_review_recovery(client, data, gap):
+    run = sample_run(session_type="morning")
+    assert client.post("/api/trades", json=BUY | dict(day="2026-11-02")).is_success
+    put(SourceDay(day=DAY, risks=json.dumps({"000001": watch_risk()})))
+    if gap != "absent":
+        end = "2026-12-17" if gap == "end" else DAY
+        raw = market(end, n=45 if gap == "end" else 25)
+        with publish(data, normalize(raw, end, rules()), []):
+            pass
+    item = health(client, run)["items"][0]
+    assert item["age"] is None and "行情待核" in item["alerts"]
+    assert "持仓超期" not in item["alerts"] and "*ST" in item["alerts"]
+    publish_prices(data, market(DAY, n=45))
+    updated = health(client, run)["items"][0]
+    assert updated["age"] == 33 and "持仓超期" in updated["alerts"]
+    assert "行情待核" not in updated["alerts"]
+
+
+@pytest.mark.parametrize("boundary", [1, 2])
+def test_m206_review_decimal(client, data, boundary):
+    trade = linked_buy("2026-12-17", 11, 1, 2)
+    run = sample_run()
+    assert client.post("/api/trades", json=trade).is_success
+    raw = market(DAY, n=25)
+    raw["bars"][-2] = bar("2026-12-17", "000002", 11)
+    # Both rounded doubles lie just ABOVE the exact 1/11 or 2/11 stop.
+    raw["bars"][-1] = bar(DAY, "000002", boundary / 11, low=0.01, factor=11)
+    publish_prices(data, raw)
+    item = health(client, run)["items"][0]
+    assert item["alerts"] == (
+        ["风险数据待核"] if boundary == 2 else ["structural_stop", "风险数据待核"]
+    )
+
+
+def test_m206_review_legacy(data, tmp_path, monkeypatch):
+    run = close(inputs(market(DAY, n=25)))
+    frozen = rows(Snapshot)[0].inputs
+    with data.engine.begin() as db:
+        db.exec_driver_sql("drop table health")
+        db.exec_driver_sql(
+            "create table health(run_id varchar primary key references pipeline_runs(run_id),result varchar not null)"
+        )
+        db.exec_driver_sql(
+            "insert into health values (?,?)", (run.run_id, '{"obsolete":true}')
+        )
+    backup(data, "old")
+    dest = tmp_path / "restored"
+    restore(data, "old", dest)
+    for root in (data.root, dest):
+        monkeypatch.setenv("LONEWOLF_DATA_DIR", str(root))
+        with TestClient(create_app(), base_url="http://127.0.0.1:8765") as c:
+            assert health(c, run)["items"] == []
+            assert len(rows(Health)[0].input_fingerprint) == 64
+            assert rows(Snapshot)[0].inputs == frozen
+            with Data().engine.connect() as db:
+                assert (
+                    db.exec_driver_sql(
+                        "select count(*) from sqlite_master where name in ('freeze_snapshot_delete','freeze_snapshot_update')"
+                    ).scalar()
+                    == 2
+                )
+            forbid_health_writes(Data())
+            assert health(c, run)["items"] == []
+
+
+def test_m201_review_json(client):
+    assert (
+        client.post(
+            "/api/trades",
+            json=BUY,
+            headers={"Content-Type": "Application/JSON ; charset=UTF-8"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/trades",
+            json=BUY,
+            headers={"Content-Type": "text/plain; charset=UTF-8"},
+        ).status_code
+        == 422
+    )
+
+
+def test_m208_review_destination(data, tmp_path):
+    backup(data, "valid")
+    for name in ("directory", "file"):
+        target = tmp_path / name
+        if name == "directory":
+            target.mkdir()
+            (target / "keep").write_text("keep")
+        else:
+            target.write_text("keep")
+        with pytest.raises(ValueError):
+            restore(data, "valid", target)
+        assert (target / "keep" if target.is_dir() else target).read_text() == "keep"
