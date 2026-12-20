@@ -1,5 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
@@ -13,7 +14,7 @@ from backend.pipeline.batch import finish, recover, start
 from backend.pipeline.enrich import Intake
 from backend.pipeline.events import process
 from backend.pipeline.report import DISCLAIMER, render
-from backend.store import Data, Run, Topic, dump, rules
+from backend.store import Data, Run, SourceDay, Topic, dump, rules
 
 
 def report_files(data, run):
@@ -22,6 +23,16 @@ def report_files(data, run):
         if not dest.exists():
             with dest.open("x") as output:
                 output.write(value)
+
+
+@contextmanager
+def workspace(live):
+    with ExitStack() as stack:
+        if live and live.market_key:
+            from backend.adapters.financial import exclusive
+
+            stack.enter_context(exclusive(live.root))
+        yield Data(root=live.root) if live else Data(), stack
 
 
 def execute(
@@ -36,9 +47,9 @@ def execute(
     live=None,
 ):
     if live:
-        if technical or ports or settings or now:
-            raise ValueError("仅支持本地收件箱")
-        settings = Settings()
+        if technical != bool(live.market_key) or ports or settings or now or run_date:
+            raise ValueError("真实接入需明确授权对应模式")
+        settings = Settings(announcements=live.announcements)
         ports = Ports(fast=live.fast, deep=live.deep)
     settings = settings or Settings.environment()
     ports = ports or Ports()
@@ -54,8 +65,9 @@ def execute(
     elif run_date:
         raise ValueError("仅技术批次接受补跑日期")
     private = settings.private()
-    data = Data(root=live.root) if live else Data()
+    financial = None
     with (
+        workspace(live) as (data, stack),
         Session(data.engine, expire_on_commit=False) as session,
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
@@ -76,6 +88,14 @@ def execute(
         if prior:
             report_files(data, prior)
             return prior
+        if live and technical:
+            from backend.adapters.financial import Financial
+
+            state = session.get(SourceDay, day) or SourceDay(day=day)
+            session.add(state)
+            session.flush()
+            financial = Financial(live, day, config["market"], state.daily_limited)
+            ports = financial.ports(data, stack, config)
         jobs = (
             start(pool, session, ports, day, config)
             if technical and session_type == "close"
@@ -94,11 +114,14 @@ def execute(
         if settings.channel != "none" and not private:
             gaps.append("未通过单聊校验，仅留本地")
             run.notification = "REJECTED"
-        if live:
+        if live and live.fast:
             from backend.adapters.live import LiveMeter
 
             meter = LiveMeter(
-                session, live, config["event_filter"]["deep_research_budget_max"], run
+                session,
+                live,
+                config["event_filter"]["deep_research_budget_max"],
+                run,
             )
         else:
             meter = Meter(session, run, settings.budget)
@@ -128,7 +151,9 @@ def execute(
         if jobs and report_version > 1:
             recover(session, run, events)
         if technical and session_type == "morning":
-            if not any(
+            if financial and financial.rejected:
+                gaps.append("拒绝 2004，公告未查全")
+            if not (financial and coverage["failed"]) and not any(
                 e.event_direction == "NEGATIVE_UPDATE" or e.status == "RESEARCHED"
                 for e in events
             ):
@@ -139,10 +164,12 @@ def execute(
             ):
                 gaps.append("MISSED_OPEN 错过开盘，不计开盘成交")
         report = (
-            finish(data, session, run, events, config, gaps, jobs)
+            finish(data, session, run, events, config, gaps, jobs, financial)
             if technical
             else None
         )
+        if financial:
+            state.daily_limited = financial.limited
         run.coverage_json = dump(
             dict(
                 announcements=coverage,

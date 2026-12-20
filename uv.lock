@@ -289,6 +289,7 @@ dependencies = [
     { name = "defusedxml" },
     { name = "duckdb" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "mcp" },
     { name = "openpyxl" },
     { name = "pydantic" },
@@ -300,7 +301,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -310,6 +310,7 @@ requires-dist = [
     { name = "defusedxml", specifier = ">=0.7" },
     { name = "duckdb", specifier = "==1.2.1" },
     { name = "fastapi", specifier = "==0.115.12" },
+    { name = "httpx", specifier = "==0.27.2" },
     { name = "mcp", specifier = "==1.30.0" },
     { name = "openpyxl", specifier = ">=3.1" },
     { name = "pydantic", specifier = ">=2.10,<3" },
@@ -321,7 +322,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = "==0.27.2" },
     { name = "pytest", specifier = ">=8" },
     { name = "ruff", specifier = ">=0.11" },
 ]

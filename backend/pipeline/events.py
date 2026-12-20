@@ -172,7 +172,15 @@ def screen_topics(session, inputs, run, rules, ports, meter, gaps):
 
 
 def filings(session, run, signals, watch, settings, ports, rule, now, gaps):
-    targets = watch | {s.screen.ticker for s in signals if s.screen.ticker}
+    targets = watch | {
+        s.screen.ticker
+        for s in signals
+        if s.screen.ticker
+        and not s.screen.negative
+        and s.screen.category in rule["allowed_categories"]
+        and s.score >= rule["min_signal_score"]
+        and s.tag not in ("RUMOR_ONLY", "BACKGROUND", "SUPPLY_CHAIN_REF")
+    }
     since = (now - timedelta(days=rule["cluster_window_days"])).isoformat()
     for tickers in session.exec(
         select(Event.tickers_json).where(
@@ -199,6 +207,9 @@ def filings(session, run, signals, watch, settings, ports, rule, now, gaps):
         try:
             for raw in ports.announcements(ticker, run.cutoff):
                 a = Announcement.model_validate(raw)
+                unlocated = a.anchor.strip() in ("", "标题", "全文", "未定位")
+                if not a.body.strip() or unlocated:
+                    a.official = False
                 if a.ticker != ticker:
                     raise ValueError
                 if instant(a.published_at) > now or a.announcement_id in seen:
@@ -222,12 +233,9 @@ def filings(session, run, signals, watch, settings, ports, rule, now, gaps):
                     announcement_id=a.announcement_id,
                     anchor=(a.anchor or "未定位") if a.body.strip() else "标题",
                     text=text,
-                    official=bool(
-                        a.official
-                        and a.body.strip()
-                        and a.anchor.strip() not in ("", "标题", "全文")
-                    ),
-                    title_only=not a.body.strip(),
+                    official=a.official,
+                    title_only=not a.body.strip() or unlocated,
+                    unlocated=bool(a.body.strip() and unlocated),
                 )
                 if result.negative or result.category != "other":
                     signals.append(
@@ -342,7 +350,9 @@ def build(session, run, group, watch, rule, *, inbox_only=False):
     if any(r.get("title_only") for r in refs):
         pending.extend(["金额", "期间"])
     if any(
-        "announcement_id" in r and not r.get("title_only") and not r.get("official")
+        "announcement_id" in r
+        and (r.get("unlocated") or not r.get("title_only"))
+        and not r.get("official")
         for r in refs
     ):
         pending.append("正式披露及定位")

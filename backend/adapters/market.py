@@ -1,4 +1,4 @@
-"""Daily dump and date-range risk ports. Only synthetic, normalized data crosses this boundary."""
+"""Daily dump and date-range risk ports. Validate normalized input before publication."""
 
 import fcntl
 import json
@@ -82,7 +82,9 @@ def risk_batch(ports, day, config):
     if not 3 <= pages <= 5:
         raise ValueError("风险页数")
     try:
-        for i in range(1, pages + 1):
+        for i in range(1, 6):
+            if i > pages and getattr(ports.risk_page, "more", False) is not True:
+                break
             if i > 1:
                 ports.sleep(max(1.2, cfg["risk_interval_seconds"]))
             page = ports.risk_page(day, end, i)
@@ -163,11 +165,13 @@ def fetch(ports, day, cfg, limited):
                 if i < cfg["rate_retries"]:
                     ports.sleep(cfg["backoff_seconds"] * 2**i)
             except Gap:
-                raise Gap("拒绝 2004") from None
+                raise
             except Exception:
                 break
     try:
         return ports.backup(day), limited, "备源"
+    except Gap:
+        raise
     except Exception:
         return None, limited, "备源不可用"
 
@@ -316,7 +320,7 @@ def _duck(data, path, **request):
         input=dump(request),
         text=True,
         capture_output=True,
-        timeout=120,
+        timeout=600 if "ingest" in request else 120,
         cwd=path.parent,
         env={
             "TMPDIR": str(path.parent),
@@ -330,13 +334,50 @@ def _duck(data, path, **request):
         return json.loads(proc.stdout)
 
 
+def latest_live_day(data):
+    data.path("market.duckdb.wal")
+    if data.path("market.duckdb").exists():
+        return _duck(data, "market.duckdb", latest=True)
+    return None
+
+
+def prepare_dump(data, raw, day, config):
+    stage = data.path(raw["stage"])
+    if raw["delta"]:
+        copyfile(data.path("market.duckdb"), stage)
+    report = _duck(
+        data,
+        stage,
+        ingest=dict(
+            day=day,
+            delta=raw["delta"],
+            years=config["market"]["history_years"],
+            limit_codes=raw["limit_codes"],
+        ),
+    )
+    if report["latest"] != day:
+        raise Gap("最新交易日与运行日不符")
+    if (
+        len(report["amounts"]) != 20
+        or [x[0] for x in report["amounts"]]
+        != sorted(x["trade_date"] for x in raw["index_daily"])[-20:]
+    ):
+        raise Gap("温度计成交额日期不完整")
+    amounts = [Decimal(str(x[1])) for x in report["amounts"]]
+    raw["breadth"].update(
+        turnover_billion=float(amounts[-1]), avg20=float(sum(amounts) / 20)
+    )
+    raw["bars"] = report["bars"]
+    raw["universe"] = [x["ticker"] for x in raw["bars"]]
+
+
 def read_market(data, tickers=None):
     data.path("market.duckdb.wal")
     return _duck(data, "market.duckdb", tickers=tickers)
 
 
 @contextmanager
-def publish(data, package, tickers):
+def publish(data, package, tickers, *, prepared=None):
     # A fresh inode for every version. Existing readers keep their immutable snapshot.
     with (
         data.path("market.lock").open("a") as lock,
@@ -345,9 +386,9 @@ def publish(data, package, tickers):
         fcntl.flock(lock, fcntl.LOCK_EX)
         data.path("market.duckdb.wal")
         target = data.path("market.duckdb")
-        stage = data.path(Path(temp) / "stage.duckdb")
-        if target.exists():
+        stage = data.path(prepared or Path(temp) / "stage.duckdb")
+        if not prepared and target.exists():
             copyfile(target, stage)
-        _duck(data, stage, write=package)
+        _duck(data, stage, write=package, prepared=bool(prepared))
         yield _duck(data, stage, tickers=tickers)
         stage.replace(target)

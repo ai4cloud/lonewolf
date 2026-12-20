@@ -1,4 +1,4 @@
-"""Read only explicit, local Batch 1 configuration. Never source a shell."""
+"""Read only explicit, local live configuration. Never source a shell."""
 
 import logging
 import os
@@ -31,17 +31,27 @@ class Route:
 @dataclass(frozen=True)
 class Live:
     root: Path
-    fast: Route
-    deep: Route
+    fast: Route | None
+    deep: Route | None
     budget: Decimal
+    market_key: str = field(default="", repr=False)
+    backup_key: str = field(default="", repr=False)
+    announcements: bool = False
+    download_host: str = ""
+    secrets: tuple[str, ...] = field(default=(), repr=False)
 
     def scrub(self, text):
+        keys = (
+            *self.secrets,
+            self.market_key,
+            self.backup_key,
+            *(r.key for r in (self.fast, self.deep) if r),
+        )
         return "\n".join(
             "[已隐去]"
-            if self.fast.key in line
-            or self.deep.key in line
+            if any(k and k in line for k in keys)
             or re.search(
-                r"(?i)authorization|bearer|api.?key|cookie|password|密钥|私钥|密码|凭据|\bsk-",
+                r"(?i)https?://|signature=|token=|authorization|bearer|api.?key|cookie|password|密钥|私钥|密码|凭据|\bsk-",
                 line,
             )
             else line
@@ -120,13 +130,16 @@ def positive(value):
     return number
 
 
-def load_live(report):
+def load_live(report, *, market=False, llm=True, static=False):
     raw = os.getenv("LONEWOLF_DATA_DIR", "")
     try:
         if not raw or not Path(raw).is_absolute():
             raise ValueError
         root = safe_path(Path(raw))
-        if root.resolve().is_relative_to(Path.cwd()) or not root.is_dir():
+        cwd = Path.cwd()
+        home = Path.home().resolve()
+        local = cwd == home and home / ".local/share" in root.resolve().parents
+        if not root.is_dir() or (root.resolve().is_relative_to(cwd) and not local):
             raise ValueError
     except (OSError, ValueError):
         report(
@@ -154,9 +167,17 @@ def load_live(report):
         report(("通过 " if ok else "失败 ") + label)
         valid &= bool(ok)
 
+    primary = values.get("HITHINK_FINANCE_API_KEY", "")
+    backup = values.get("HITHINK_FINANCE_BACKUP_API_KEY", "")
+    if static and primary and not primary.startswith("your_"):
+        market = True
+        llm = any(
+            values.get(stage + "_API_KEY")
+            and not values[stage + "_API_KEY"].startswith("your_")
+            for stage in STAGES
+        )
     for name, expected in dict(
         ZSXQ_ENABLED="false",
-        ANNOUNCEMENT_FETCH_ENABLED="false",
         NOTIFIER_CHANNEL="none",
         LONEWOLF_OFFLINE="true",
         LONEWOLF_MOCK="true",
@@ -165,7 +186,50 @@ def load_live(report):
         check(
             values.get(name, default).lower() == expected
             and os.getenv(name, expected).lower() == expected,
-            f"星球、公告、通知须关闭，离线模拟保护须开启 {name}={expected}",
+            f"星球、通知须关闭，离线模拟保护须开启 {name}={expected}",
+        )
+    flag = "ANNOUNCEMENT_FETCH_ENABLED"
+    announcements = values.get(flag, "").lower()
+    allowed = {"true", "false"} if market else {"false"}
+    check(
+        announcements in allowed and os.getenv(flag, "false").lower() in allowed,
+        "公告开关仅行情模式允许开启"
+        + ("（已开启）" if market and announcements == "true" else ""),
+    )
+    host = values.get("HITHINK_FINANCE_DOWNLOAD_HOST", "").lower()
+    if market:
+
+        def valid_key(key):
+            return bool(re.fullmatch(r"[a-zA-Z0-9._~-]+", key)) and not key.startswith(
+                "your_"
+            )
+
+        check(valid_key(primary), "同花顺行情主密钥")
+        check(
+            not backup or (backup != primary and valid_key(backup)),
+            "同花顺备灾密钥可选且须与主密钥不同",
+        )
+        check(
+            not host
+            or (
+                len(host) <= 253
+                and re.fullmatch(
+                    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host
+                )
+                and not host.endswith((".local", ".internal", ".localhost"))
+            ),
+            "独立 HTTPS 下载主机",
+        )
+    options = dict(
+        market_key=primary if market else "",
+        backup_key=backup if market else "",
+        announcements=market and announcements == "true",
+        download_host=host,
+        secrets=tuple(v for k, v in values.items() if k.endswith("_API_KEY") and v),
+    )
+    if not llm:
+        return (
+            Live(root, None, None, Decimal(0), **options) if valid and market else None
         )
     routes = []
     for stage in STAGES:
@@ -207,4 +271,4 @@ def load_live(report):
     except ValueError:
         check(False, "每日预算须为有限正数")
         return None
-    return Live(root, *routes, budget) if valid else None
+    return Live(root, *routes, budget, **options) if valid else None

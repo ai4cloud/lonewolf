@@ -7,7 +7,15 @@ from decimal import Decimal
 
 from sqlmodel import select
 
-from backend.adapters.market import Gap, fetch, normalize, publish, reject, risk_batch
+from backend.adapters.market import (
+    Gap,
+    fetch,
+    normalize,
+    prepare_dump,
+    publish,
+    reject,
+    risk_batch,
+)
 from backend.ledger import settle
 from backend.pipeline.technical import features, rank
 from backend.store import Event, Observation, Run, Snapshot, SourceDay, dump, uid
@@ -63,7 +71,7 @@ def start(pool, session, ports, day, config):
     return cache, prices, risks
 
 
-def finish(data, session, run, events, config, gaps, jobs):
+def finish(data, session, run, events, config, gaps, jobs, financial=None):
     if jobs is None:
         return dict(
             reason="盘前增量仅更新事件，未假设开盘成交", cards={}, picks=[], blocked=[]
@@ -75,9 +83,15 @@ def finish(data, session, run, events, config, gaps, jobs):
             cache.risks = dump(rows)
     try:
         raw, cache.daily_limited, source = prices.result()
+        if financial and financial.rejected:
+            # A denial on the optional notice port also invalidates this batch.
+            raise Gap("拒绝 2004")
         if raw is None:
             raise Gap(source)
         try:
+            stage = raw.get("stage")
+            if stage is not None:
+                prepare_dump(data, raw, run.run_date, config)
             package = normalize(raw, run.run_date, config)
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             raise Gap("marketdb validate 字段异常") from None
@@ -93,7 +107,7 @@ def finish(data, session, run, events, config, gaps, jobs):
             if e.status == "RESEARCHED"
         ):
             raise Gap("候选标的覆盖不足")
-        with publish(data, package, sorted(tickers)) as market:
+        with publish(data, package, sorted(tickers), prepared=stage) as market:
             result = compare(
                 session,
                 run,

@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -13,7 +14,7 @@ import httpx
 from sqlalchemy import text
 from sqlmodel import Session, select
 
-from backend.adapters.live_config import STAGES, valid_route
+from backend.adapters.live_config import GLM, STAGES, valid_route
 from backend.adapters.model import Research, Screen, instruction, validate
 from backend.adapters.ports import redact
 from backend.store import Data, Usage, dump, rules, safe_path
@@ -25,11 +26,19 @@ def today():
 
 def payload(route, schema, texts):
     if schema is None:
-        return dict(
+        version = re.match(r"glm-(\d+)(?:\.(\d+))?", route.model)
+        body = dict(
             model=route.model,
             messages=[dict(role="user", content="Reply OK")],
             max_tokens=8,
         )
+        if (
+            route.base_url == GLM
+            and version
+            and tuple(map(int, version.groups("0"))) >= (4, 5)
+        ):
+            body["thinking"] = {"type": "disabled"}
+        return body
     # Standard JSON mode, enforce the full schema locally even on providers
     # without server-side structured-output support.
     return dict(

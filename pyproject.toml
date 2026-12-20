@@ -3,6 +3,7 @@ name = "lonewolf"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "httpx==0.27.2",
     "duckdb==1.2.1",
     "fastapi==0.115.12",
     "uvicorn==0.34.0",
@@ -27,7 +28,7 @@ module-name = ["backend", "config"]
 module-root = ""
 
 [dependency-groups]
-dev = ["httpx==0.27.2", "pytest>=8", "ruff>=0.11"]
+dev = ["pytest>=8", "ruff>=0.11"]
 
 [tool.pytest.ini_options]
 addopts = "-p no:cacheprovider"
