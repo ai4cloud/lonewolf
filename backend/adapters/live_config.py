@@ -15,6 +15,9 @@ GLM = "https://open.bigmodel.cn/api/paas/v4"
 DS = "https://api.deepseek.com"
 # Local planning assumptions in CNY per million input/output tokens.
 PRICES = {GLM: ("50", "150"), DS: ("30", "120")}
+DS_LEGACY_PRICES = {"deepseek-chat": ("4", "8"), "deepseek-reasoner": ("4", "16")}
+# Retired provider names remain available as local configuration aliases.
+DS_LEGACY_THINKING = {"deepseek-chat": "disabled", "deepseek-reasoner": "enabled"}
 STAGES = ("FAST_LLM", "REASONING_LLM")
 
 
@@ -26,6 +29,14 @@ class Route:
     input_price: Decimal
     output_price: Decimal
     ceiling: Decimal
+
+    @property
+    def thinking(self):
+        return DS_LEGACY_THINKING.get(self.model) if self.base_url == DS else None
+
+    @property
+    def request_model(self):
+        return "deepseek-flash" if self.thinking else self.model
 
 
 @dataclass(frozen=True)
@@ -303,25 +314,30 @@ def load_live(
             if valid and (market or zsxq or setup)
             else None
         )
-    routes = []
-    for stage in STAGES:
-        url = values.get(stage + "_BASE_URL", "")
-        model = values.get(stage + "_MODEL", "")
+    pairs = [
+        (values.get(stage + "_BASE_URL", ""), values.get(stage + "_MODEL", ""))
+        for stage in STAGES
+    ]
+    for stage, (url, model) in zip(STAGES, pairs, strict=True):
         check(url in PRICES, stage + " 标准端点白名单，禁止 Coding Plan")
         check(valid_route(url, model), stage + " 模型与端点配对")
+    shared_endpoint = pairs[0][0] == pairs[1][0] and all(
+        valid_route(url, model) for url, model in pairs
+    )
+    routes = []
+    for stage, (url, model) in zip(STAGES, pairs, strict=True):
         key = values.get(stage + "_API_KEY", "")
-        if not key or key.startswith("your_"):
-            key = ""
-            if (
-                stage == STAGES[1]
-                and url == GLM
-                and routes
-                and routes[0].base_url == GLM
-            ):
-                key = routes[0].key
-        check(bool(re.fullmatch(r"[a-zA-Z0-9._~-]+", key)), stage + " 密钥")
+        if not key and stage == STAGES[1] and shared_endpoint:
+            key = values.get(STAGES[0] + "_API_KEY", "")
+        check(
+            bool(re.fullmatch(r"[a-zA-Z0-9._~-]+", key))
+            and not key.startswith("your_"),
+            stage + " 密钥",
+        )
         try:
             inp, out = PRICES.get(url, ("", ""))
+            if url == DS:
+                inp, out = DS_LEGACY_PRICES.get(model, (inp, out))
             route = Route(
                 url,
                 model,
@@ -335,6 +351,10 @@ def load_live(
                 True,
                 f"{stage} 输入/输出单价 {route.input_price}/{route.output_price} 元/百万 token，预留 {route.ceiling} 元",
             )
+            if route.thinking:
+                report(
+                    f"{stage} {route.model} 请求模型 {route.request_model}，thinking={route.thinking}"
+                )
         except ValueError:
             check(False, stage + " 单价和预留须为有限正数")
     try:

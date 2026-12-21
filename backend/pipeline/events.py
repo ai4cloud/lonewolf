@@ -484,9 +484,7 @@ def process(session, inputs, run, rules, settings, ports, meter, now, gaps):
                 meter,
                 ports,
                 rule,
-                []
-                if meter.inbox_only
-                else retrieve(rules, e.category, run.run_date, now),
+                retrieve(rules, e.category, run.run_date, now),
             )
         if e.verification_level == "UNVERIFIED" and e.status in (
             "RESEARCHED",
