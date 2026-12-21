@@ -31,8 +31,9 @@ export async function bridge(page, path) {
 
 // One page per command. Python owns the durable cursor and throttling.
 export function register(cli, getText = bridge, strategy) {
-  return cli({site: "zsxq", name: "sync", domain: "wx.zsxq.com", browser: true,
+  return cli({site: "zsxq", name: "sync", access: "read", domain: "wx.zsxq.com", browser: true,
     strategy, description: "Read a single authorized topic page",
-    args: [{name: "group", type: "string", required: true}, {name: "cursor", type: "string"}],
+    args: [{name: "group", type: "string", required: true},
+      {name: "cursor", type: "string", valueRequired: true}],
     func: (page, args) => sync(path => getText(page, path), args.group, args.cursor)});
 }

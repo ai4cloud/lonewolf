@@ -80,7 +80,7 @@ def note_fields(response):
         body = "\n".join(note_fields(x)[0] for x in body)
     if isinstance(body, dict):
         body = note_fields(body)[0]
-    return body.strip(), response.get("tl", "")
+    return body.strip(), response.get("tl") or response.get("title") or ""
 
 
 URL = re.compile(r'https?://[^\s<>"，。；]+', re.I)

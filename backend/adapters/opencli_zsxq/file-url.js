@@ -6,7 +6,7 @@ export async function fileUrl(getText, id) {
 }
 
 export function register(cli, getText = bridge, strategy) {
-  return cli({site: "zsxq", name: "file-url", domain: "wx.zsxq.com", browser: true,
+  return cli({site: "zsxq", name: "file-url", access: "read", domain: "wx.zsxq.com", browser: true,
     strategy, description: "Resolve an authorized attachment for immediate download",
     args: [{name: "id", type: "string", required: true}],
     func: (page, args) => fileUrl(path => getText(page, path), args.id)});

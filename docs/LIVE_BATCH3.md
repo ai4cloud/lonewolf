@@ -22,6 +22,15 @@ lonewolf setup-zsxq
 
 此命令检查版本，若目录缺失则执行一次 `opencli adapter eject zsxq`。在 `~/.opencli/clis/zsxq/` 补入仓库的 `sync.js`、`file-url.js` 并绑定宿主注册表。已有同内容文件保持原样，定制或路径异常时停止。只在此步骤安装扩展，不修改 node_modules。更新前请自行保留原有定制。回滚时关闭星球开关，只移走本次新增的两个文件，不删除整个目录。OpenCLI 自身的状态与浏览器登录仍由用户管理。
 
+如已安装旧版扩展，先核对并将这两个旧文件备份到扩展目录之外，再运行安装命令。用同一套 OpenCLI 离线检查命令注册，无需打开 Chrome。
+
+```sh
+CI=1 opencli validate zsxq/sync
+CI=1 opencli validate zsxq/file-url
+```
+
+每条都应退出 0，显示 `PASS`、`Checked 1 command(s)`、零错误和零警告，且没有模块加载失败提示。OpenCLI 1.8.6 找不到目标时也可能显示 `PASS` 和 `Checked 0 command(s)`，此时请停止并核对安装。两个命令均声明 `access: "read"`。首轮省略 `--cursor`，翻页时该选项必须带时间值。
+
 ## 2. 本地核对与诊断
 
 自行打开 Chrome，核实所用账号、目标星球的授权范围、登录状态与 Browser Bridge 连接。LoneWolf 不读 Chrome 文件，不尝试自动登录或规避限流。
@@ -65,6 +74,7 @@ lonewolf run --live-zsxq --live-market --live-llm
 
 ## 协议假设与未核事项
 
-- 本地只用假进程和模拟注册表验收。假设 OpenCLI 返回可识别的主版本至少 1 的三段版本号，支持 `@jackwener/opencli/registry`、`Strategy.COOKIE`、页面 `evaluate`、字符串命名参数及 `-f json` 对象或单项数组。浏览器在已登录的 wx.zsxq.com 环境对 api.zsxq.com 执行带会话的只读 GET。假设 `resp_data.topics`、带时区的时间戳、`talk` 与 `resp_data.download_url` 符合规范。JS 在解析前将 ID 转成字符串。版本检查不能证明桥接、实际字段和权限兼容。
-- 有道只读 share.note.youdao.com 下的受支持路径，例如 `/s/<id>`，按 `sev=j1` 读取，间隔 0.5 到 1 秒。普通失败才降级 `opencli youdao note`，假设返回 `content` 或 `body` 和可选 `tl`。不跟随 HTTP 重定向。图片限 image.zsxq.com、images.zsxq.com，文件限 file.zsxq.com、files.zsxq.com。要求 HTTPS、公网解析并固定连接地址，独立客户端禁代理和跳转。笔记、图片、文件分别最多 2、10、32 MB。实际域名不符时先人工核实，不自动扩大范围。
-- 未验证真实 Chrome、OpenCLI、网页接口、CDN、OCR 引擎、模型视觉能力、计费、行情或实际阅读效果。解析失败可使用获准的本地手工导入通道。
+- 已在隔离的临时 HOME 中用 OpenCLI 1.8.6 离线验证两个扩展的加载与注册，业务调用仅用假进程和模拟响应。假设浏览器在已登录的 wx.zsxq.com 环境对 api.zsxq.com 执行带会话的只读 GET，`resp_data.topics`、带时区的时间戳、`talk` 与 `resp_data.download_url` 符合规范。JS 在解析前将 ID 转成字符串。
+- 有道只读 share.note.youdao.com 下的受支持路径，例如 `/s/<id>` 和 `/web/#/note/<id>`，按 `sev=j1` 读取，间隔 0.5 到 1 秒。普通失败后仅从校验通过的链接提取编号，重建 `https://share.note.youdao.com/ynoteshare/index.html?id=<id>&type=note` 交给 `opencli youdao note`，不转发原链接的参数或片段。非法链接不降级。支持单元素数组中的 `title` 和 `content`，标题优先取非空 `tl`，其次取 `title`。双失败或正文为空仍标待核。
+- 不跟随 HTTP 重定向。图片限 image.zsxq.com、images.zsxq.com，文件限 file.zsxq.com、files.zsxq.com。要求 HTTPS、公网解析并固定连接地址，独立客户端禁代理和跳转。笔记、图片、文件分别最多 2、10、32 MB。实际域名不符时先人工核实，不自动扩大范围。
+- 未验证真实 Chrome、OpenCLI 业务命令、网页接口、CDN、OCR 引擎、模型视觉能力、计费、行情或实际阅读效果。解析失败可使用获准的本地手工导入通道。

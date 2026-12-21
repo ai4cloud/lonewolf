@@ -249,17 +249,35 @@ def test_b303_js_to_sqlite_and_groups(data, ready, invoke):
     (ready.home / "loader.mjs").write_text("""
 export async function resolve(key,context,next){
   if(key !== "@jackwener/opencli/registry") return next(key,context);
-  const code="export const Strategy={COOKIE:'cookie'},cli=cmd=>globalThis.commands[cmd.name]=cmd";
+  const code=`
+    export const Strategy={COOKIE:'cookie'};
+    export function cli(cmd) {
+      if (cmd.access !== "read" && cmd.access !== "write") {
+        throw Error("Command "+cmd.site+"/"+cmd.name+" must declare access: 'read' | 'write'");
+      }
+      globalThis.commands[cmd.name] = cmd;
+      return cmd;
+    }
+  `;
   return {url:"data:text/javascript,"+encodeURIComponent(code),shortCircuit:true};
 }
 """)
     (ready.home / "parser.mjs").write_text("""
 import {readFileSync} from 'node:fs';
 import {register} from 'node:module';
+import assert from 'node:assert/strict';
 globalThis.commands={};
 register('./loader.mjs',import.meta.url);
+const {cli} = await import('@jackwener/opencli/registry');
+assert.throws(() => cli({site:'sample',name:'stub'}), /must declare access/);
+assert.throws(() => cli({site:'sample',name:'stub',access:'invalid'}), /must declare access/);
 await import('./.opencli/clis/zsxq/file-url.js');
-if(!commands['file-url'] || !commands.sync) throw Error();
+assert.equal(commands.sync.access, 'read');
+assert.equal(commands['file-url'].access, 'read');
+const cursor = commands.sync.args.find(arg => arg.name === 'cursor');
+assert.equal(cursor.type, 'string');
+assert.ok(!cursor.required);
+assert.equal(cursor.valueRequired, true);
 const page={evaluate:async ()=>readFileSync(0,'utf8')};
 console.log(JSON.stringify(await commands.sync.func(page,{group:"111"})));
 """)
@@ -423,7 +441,14 @@ def test_b305_multi_note_and_fallback(media, api, invoke):
         assert request.url.params == httpx.QueryParams(sev="j1")
         assert min(request.extensions["timeout"].values()) > 0
     assert media.actions()[1:] == [
-        ["youdao", "note", url, "-f", "json"] for url in urls[1:]
+        [
+            "youdao",
+            "note",
+            f"https://share.note.youdao.com/ynoteshare/index.html?id={nid}&type=note",
+            "-f",
+            "json",
+        ]
+        for nid in ("beta", "empty", "failed")
     ]
     assert len(media.waits) == 3 and all(0.5 <= s <= 1 for s in media.waits)
     assert {n.fetch_method for n in rows(Note) if n.fetch_status == "DONE"} == {
@@ -437,11 +462,46 @@ def test_b305_multi_note_and_fallback(media, api, invoke):
     )
 
 
+@pytest.mark.parametrize(
+    "path,fields,expected",
+    [
+        ("s/", {}, "分享标题"),
+        ("web/#/note/", {"tl": ""}, "分享标题"),
+        ("s/", {"tl": "原始标题"}, "原始标题"),
+    ],
+)
+def test_b305_canonical_fallback_and_title(media, api, invoke, path, fields, expected):
+    link = "https://share.note.youdao.com/" + path + "case_1-A"
+    media.queue(
+        complete(post("1", "#笔记链接# " + link)),
+        [dict(title="分享标题", content="合成笔记正文", url=IMAGE, **fields)],
+    )
+    api.replies["/yws/public/note/case_1-A"] = [httpx.Response(500)]
+    invoke("run", "--live-zsxq")
+    (note,) = rows(Note)
+    assert note.fetch_method == "opencli_browser" and note.fetch_status == "DONE"
+    assert (note.note_title, note.extracted_text) == (expected, "合成笔记正文")
+    assert note.source_url == link
+    assert len(api.requests) == 1 and api.requests[0].headers["Referer"] == link
+    assert media.actions()[1:] == [
+        [
+            "youdao",
+            "note",
+            "https://share.note.youdao.com/ynoteshare/index.html?id=case_1-A&type=note",
+            "-f",
+            "json",
+        ]
+    ]
+    assert SIGN not in rows(Run)[0].html
+
+
 def test_b305_no_unsafe_fallback(media, api, invoke):
     urls = [
         "http://share.note.youdao.com/s/x",
         "https://note.youdao.com/s/x",
         NOTE + "x?sig=" + SIGN,
+        NOTE + "x#unexpected",
+        "https://share.note.youdao.com/web/#/note/x?sig=" + SIGN,
         NOTE + MAIN,
         NOTE + "a/../b",
         NOTE + "-x;ls",

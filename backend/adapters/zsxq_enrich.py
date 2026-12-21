@@ -141,8 +141,9 @@ def http_note(url, headers):
 
 
 def browser_note(client, url):
-    note_id(url)
-    response = client.request("youdao", "note", url)
+    nid = note_id(url)
+    share = f"https://{NOTES}/ynoteshare/index.html?id={nid}&type=note"
+    response = client.request("youdao", "note", share)
     if client.stopped:
         raise ValueError("笔记未读取")
     return response
