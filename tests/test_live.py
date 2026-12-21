@@ -591,3 +591,55 @@ def test_b105_http_overrun(data, invoke, wire):
     invoke("run", "--live-llm")
     (row,) = rows(Usage)
     assert row.status == "HTTP_ERROR" and row.cost_cny == 2 and row.tokens == 20000
+
+
+def test_b2_step0_direct_httpx():
+    import tomllib
+
+    project = tomllib.loads((PROJECT / "pyproject.toml").read_text())["project"]
+    assert "httpx==0.27.2" in project["dependencies"]
+
+
+def test_b2_step0_home(tmp_path, monkeypatch, invoke):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / ".local/share/lonewolf"
+    root.mkdir(parents=True)
+    configure(root)
+    monkeypatch.setenv("LONEWOLF_DATA_DIR", str(root))
+    invoke("doctor")
+    for path in (tmp_path, tmp_path / ".local/share", tmp_path / "ordinary"):
+        path.mkdir(exist_ok=True)
+        configure(path)
+        monkeypatch.setenv("LONEWOLF_DATA_DIR", str(path))
+        invoke("doctor", code=2)
+
+
+@pytest.mark.parametrize("model", ["glm-4.5", "glm-4.5-air", "glm-5.4"])
+def test_b2_step0_thinking(data, invoke, wire, model):
+    configure(
+        data.root,
+        FAST_LLM_MODEL=model,
+        REASONING_LLM_BASE_URL=DS,
+        REASONING_LLM_API_KEY=KEY,
+        REASONING_LLM_MODEL="deepseek-v4-pro",
+    )
+    wire[1].extend([answer(), answer()])
+    invoke("doctor", "--check-llm")
+    glm, deepseek = [json.loads(r.content) for r in wire[0]]
+    assert glm["thinking"] == {"type": "disabled"}
+    assert "thinking" not in deepseek
+    wire[1].extend(
+        [
+            httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"reasoning_content": "guess", "content": ""}}
+                    ]
+                },
+            ),
+            answer(),
+        ]
+    )
+    assert "INVALID" in invoke("doctor", "--check-llm", code=1)

@@ -1,4 +1,4 @@
-"""Isolated DuckDB interpreter. Fixed SQL, no extension downloads or file scans."""
+"""Isolated DuckDB interpreter. Fixed SQL, no extension downloads or arbitrary file scans."""
 
 import json
 import os
@@ -11,15 +11,125 @@ def forbidden(*args):
     raise PermissionError("offline")
 
 
-def write(db, package):
-    # The port supplies a complete rolling dump. Factor is cumulative as of each bar.
+def ingest(db, files, spec):
+    """Load only local dumps. Keep ten years of bars out of Python and IPC."""
+    day = spec["day"]
     db.execute(
-        """create or replace table wb_raw_daily as
-        select unnest(?::struct(ticker varchar, trade_date date, open double, high double,
-        low double, close double, volume bigint, amount_wan double, factor double,
-        status varchar)[], recursive:=true)""",
-        [package["bars"]],
+        """create temp table incoming as
+        select left(thscode,6) ticker,
+          date '1970-01-01' + ((date_ms+28800000)//86400000)::int trade_date,
+          open_price::double as open, high_price::double as high,
+          low_price::double as low, close_price::double as close,
+          volume::bigint volume, turnover::double/10000 amount_wan,
+          case when volume=0 then 'SUSPENDED'
+            when low_price=high_price and thscode in (select unnest(?::varchar[]))
+                 and date_ms = epoch_ms(?::date)-28800000 then 'LIMIT_UP'
+            else 'NORMAL' end status,
+          (regexp_full_match(thscode,'[0-9]{6}[.](SH|SZ|BJ)')
+            and currency='CNY' and "interval"='1d' and adjusted='none'
+            and (date_ms+28800000)%86400000=0 and volume=trunc(volume)
+            and isfinite(volume) and volume>=0 and turnover>=0 and isfinite(turnover)
+            and low_price>0 and low_price<=open_price and low_price<=close_price
+            and high_price>=open_price and high_price>=close_price
+            and isfinite(high_price)) as valid
+        from read_parquet(?)""",
+        [spec["limit_codes"], day, files[0]],
     )
+    if db.execute(
+        """select exists(select 1 from incoming where valid is not true
+           or trade_date>?::date) or exists(select 1 from incoming
+           group by ticker,trade_date having count(*)>1)""",
+        [day],
+    ).fetchone()[0]:
+        raise ValueError
+    if spec["delta"]:
+        if not db.execute("""select min(trade_date) <= (select max(trade_date) from wb_raw_daily)
+                from incoming""").fetchone()[0]:
+            raise ValueError
+        # Refresh overlapping days, retaining status known only to earlier pools.
+        db.execute(
+            """update incoming i set status='LIMIT_UP' from wb_raw_daily b
+            where b.trade_date=i.trade_date and b.ticker=i.ticker and i.trade_date<?::date
+              and b.status='LIMIT_UP' and i.high=i.low and i.volume>0""",
+            [day],
+        )
+        db.execute("""insert into incoming
+            select ticker, trade_date,open,high,low,close,volume,amount_wan,status,true
+            from wb_raw_daily where trade_date<(select min(trade_date) from incoming)""")
+    db.execute(
+        """delete from incoming where trade_date<=?::date - to_years(?::int)""",
+        [day, spec["years"]],
+    )
+    db.execute(
+        """create temp table actions as
+        select left(thscode,6) ticker,
+          date '1970-01-01' + ((ex_date_ms+28800000)//86400000)::int ex_day,
+          dividend_per_share::double cash, per_share_bonus::double bonus,
+          allotment_ratio::double rights, allotment_price::double price,
+          (regexp_full_match(thscode,'[0-9]{6}[.](SH|SZ|BJ)') and currency='CNY'
+            and (ex_date_ms+28800000)%86400000=0) as valid
+        from read_parquet(?)""",
+        [files[1]],
+    )
+    if db.execute("""select exists(select 1 from actions where valid is not true or
+             (cash>=0 and bonus>=0 and rights>=0 and price>=0 and
+             isfinite(cash+bonus+rights+price)) is not true)
+             or exists(select 1 from actions group by ticker,ex_day having count(*)>1)""").fetchone()[
+        0
+    ]:
+        raise ValueError
+    # For each ex-date P_ex=(P_prev-cash+rights*price)/(1+bonus+rights).
+    # Rebuild even on incremental refreshes. No future events or suspended quotes.
+    db.execute(
+        """create temp table factors as
+        select a.ticker,ex_day, product(close*(1+bonus+rights)/(close-cash+rights*price))
+            over(partition by a.ticker order by ex_day) factor
+        from actions a asof join (select ticker,trade_date,close from incoming where volume>0) b
+          on a.ticker=b.ticker and a.ex_day>b.trade_date
+        where ex_day<=?::date""",
+        [day],
+    )
+    db.execute("""create or replace table wb_raw_daily as
+        select b.* exclude(valid),coalesce(f.factor,1.0) factor
+        from incoming b asof left join factors f
+        on b.ticker=f.ticker and b.trade_date>=f.ex_day""")
+    if db.execute("""select count(*) from wb_raw_daily
+        where not isfinite(factor) or factor<=0""").fetchone()[0]:
+        raise ValueError
+    db.execute(
+        "create or replace table wb_live as select max(trade_date) as latest from wb_raw_daily"
+    )
+    latest = db.execute("select latest from wb_live").fetchone()[0]
+    amounts = db.execute("""select trade_date,sum(amount_wan)/100000
+         from wb_raw_daily group by trade_date order by trade_date desc limit 20""").fetchall()
+    cur = db.execute("select * from wb_raw_daily where trade_date=?::date", [day])
+    names = [col[0] for col in cur.description]
+    return dict(
+        latest=latest,
+        amounts=amounts[::-1],
+        bars=[dict(zip(names, row, strict=True)) for row in cur.fetchall()],
+    )
+
+
+def latest(db):
+    if db.execute(
+        "select count(*) from information_schema.tables where table_name='wb_live'"
+    ).fetchone()[0]:
+        return db.execute("select latest from wb_live").fetchone()[0]
+    return None
+
+
+def write(db, package, prepared=False):
+    if not prepared:
+        db.execute("drop table if exists wb_live")
+        # The port supplies a complete rolling dump. Factor is cumulative as of each bar.
+        db.execute(
+            """create or replace table wb_raw_daily as
+            select unnest(?::struct(ticker varchar, trade_date date, open double, high double,
+            low double, close double, volume bigint, amount_wan double, factor double,
+            status varchar)[], recursive:=true)""",
+            [package["bars"]],
+        )
     if db.execute("""select count(*) from wb_raw_daily
             where trade_date is null or ticker is null or close is null
             or factor is null or not regexp_full_match(ticker,'[0-9]{6}')""").fetchone()[
@@ -89,7 +199,7 @@ if __name__ == "__main__":
     payload = json.load(sys.stdin)
     path = Path(sys.argv[1])
     root = Path(os.environ["LONEWOLF_DATA_DIR"]).resolve()
-    writing = "write" in payload
+    writing = "write" in payload or "ingest" in payload
     if (
         path.resolve() != path
         or not path.is_relative_to(root)
@@ -101,18 +211,33 @@ if __name__ == "__main__":
         )
     ):
         raise ValueError("invalid market path")
+    files = []
+    if "ingest" in payload:
+        for name in ("daily.parquet", "actions.parquet"):
+            f = path.with_name(name)
+            if f.resolve() != f or not f.is_file() or f.stat().st_nlink != 1:
+                raise ValueError
+            files.append(str(f))
     with duckdb.connect(
         sys.argv[1],
-        read_only="write" not in payload,
+        read_only=not writing,
         config={
-            "enable_external_access": "false",
+            "enable_external_access": "true" if files else "false",
+            "autoinstall_known_extensions": "false",
+            "autoload_known_extensions": "false",
             "threads": "2",
             "temp_directory": "",
         },
     ) as db:
-        if "write" in payload:
-            write(db, payload["write"])
+        if files:
+            db.execute("SET allowed_paths = ?", [files])
+            db.execute("SET enable_external_access = false")
+            output = ingest(db, files, payload["ingest"])
+        elif "write" in payload:
+            write(db, payload["write"], payload.get("prepared", False))
+            sys.exit(0)
+        elif "latest" in payload:
+            output = latest(db)
         else:
-            print(
-                json.dumps(read(db, payload["tickers"]), default=str, allow_nan=False)
-            )
+            output = read(db, payload["tickers"])
+        print(json.dumps(output, default=str, allow_nan=False))

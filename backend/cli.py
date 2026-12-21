@@ -77,7 +77,14 @@ def main():
         action="store_true",
         help="使用标准模型处理授权材料，会外送并可能收费",
     )
-    cmds.add_parser("doctor", allow_abbrev=False).add_argument(
+    batch.add_argument(
+        "--live-market", action="store_true", help="接入同花顺和东财，按配置查询公告"
+    )
+    doctor = cmds.add_parser("doctor", allow_abbrev=False)
+    doctor.add_argument(
+        "--check-market", action="store_true", help="轻量只读探测同花顺行情"
+    )
+    doctor.add_argument(
         "--check-llm", action="store_true", help="探测两阶段模型，会联网且可能收费"
     )
     batch.add_argument("--session", choices=["morning", "close"], default="close")
@@ -103,14 +110,23 @@ def main():
     rollback.add_argument("version")
     rollback.add_argument("--baseline", required=True)
     args = parser.parse_args()
-    if args.action == "doctor" or (args.action == "run" and args.live_llm):
+    checking = args.action == "doctor"
+    if checking or (args.action == "run" and (args.live_llm or args.live_market)):
         from backend.adapters.live_config import load_live
 
         try:
-            config = load_live(print)
+            market = args.check_market if checking else args.live_market
+            llm = args.check_llm if checking else args.live_llm
+            static = checking and not (market or llm)
+            config = load_live(print, market=market, llm=llm or static, static=static)
             if config is None:
                 parser.error("配置检查失败，已停止")
-            if args.action == "doctor":
+            if checking:
+                if args.check_market:
+                    from backend.adapters.financial import probe_market
+
+                    if not probe_market(config):
+                        parser.exit(1)
                 if args.check_llm:
                     from backend.adapters.live import probe
 
@@ -118,8 +134,19 @@ def main():
                         parser.exit(1)
             else:
                 run = execute(
-                    session_type=args.session, report_version=args.version, live=config
+                    session_type=args.session,
+                    report_version=args.version,
+                    live=config,
+                    technical=market,
                 )
+                if run is None:
+                    print("盘前无新增事件")
+                    return
+                if market:
+                    print("行情批次 · " + ("标准模型" if llm else "本地模拟阅读"))
+                    for gap in json.loads(run.gaps_json):
+                        if "暂停技术精选" in gap or "公告未查全" in gap:
+                            print(gap)
                 print(f"报告位于数据目录 reports/{run.run_id}.html")
         except Exception:
             parser.error("本地执行失败，请核对目录、依赖、账本及批次参数")
