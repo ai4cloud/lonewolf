@@ -150,12 +150,13 @@ class RiskPages:
                         invalid.add(ticker)
                     else:
                         name = name.strip().upper()
-                        names[ticker] = (
+                        names.setdefault(
+                            ticker,
                             "*ST"
                             if "*ST" in name
                             else "ST"
                             if "ST" in name
-                            else "NORMAL"
+                            else "NORMAL",
                         )
                 if report == UNLOCK:
                     when = day_of(row["FREE_DATE"])

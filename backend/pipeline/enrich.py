@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from sqlmodel import select
 
-from backend.adapters.ports import missing
+from backend.adapters.ports import missing, redact
 from backend.adapters.sync import instant
 from backend.store import Attachment, Note, Topic, TopicAttachment, TopicNote, dump
 
@@ -80,11 +80,22 @@ def note_fields(response):
         body = "\n".join(note_fields(x)[0] for x in body)
     if isinstance(body, dict):
         body = note_fields(body)[0]
-    return body.strip(), response.get("tl", "")
+    return body.strip(), response.get("tl") or response.get("title") or ""
 
 
-def links(text):
-    for url in dict.fromkeys(re.findall(r'https?://[^\s<>"，。；]+', text)):
+URL = re.compile(r'https?://[^\s<>"，。；]+', re.I)
+
+
+def links(text, strict=False):
+    for url in dict.fromkeys(URL.findall(text)):
+        if strict:
+            from backend.adapters.zsxq_enrich import note_id
+
+            try:
+                yield "youdao", note_id(url), url
+            except ValueError:
+                yield "other_web", digest(url), ""
+            continue
         parts = urlsplit(url)
         params = parse_qs(parts.query)
         params.update(parse_qs(parts.fragment.split("?")[-1]))
@@ -99,9 +110,10 @@ def links(text):
 
 
 class Intake:
-    def __init__(self, session, data, ports, now, group, gaps):
+    def __init__(self, session, data, ports, now, group, gaps, *, live=None, rule=None):
         self.session, self.data, self.ports = session, data, ports
         self.now, self.group, self.gaps = now, group, gaps
+        self.live, self.rule = live, rule
         self.inputs = {}
         self.notes = set()
         self.files = set()
@@ -114,6 +126,11 @@ class Intake:
                 if item.local_cache_path == expected:
                     self.data.path(expected).unlink(missing_ok=True)
                     item.local_cache_path = ""
+
+    def clean(self, value):
+        if not self.live:
+            return value
+        return redact(self.live.scrub(URL.sub("[链接]", value)))
 
     def note(self, provider, key, url):
         ident = provider + ":" + key
@@ -141,6 +158,7 @@ class Intake:
             ]:
                 try:
                     body, title = note_fields(get())
+                    body, title = self.clean(body), self.clean(title)
                     if body:
                         n.extracted_text, n.note_title = body, title
                         n.fetch_status, n.fetch_method = "DONE", method
@@ -155,7 +173,7 @@ class Intake:
 
     def attachment(self, obj, image, text):
         key = str(obj["image_id" if image else "file_id"])
-        name = obj.get("name", obj.get("file_name", ""))
+        name = self.clean(obj.get("name", obj.get("file_name", "")).strip())
         kind = "image" if image else name.rsplit(".", 1)[-1].lower()
         ident = ("image:" if image else "file:") + key
         a = self.session.get(Attachment, ident) or Attachment(
@@ -163,14 +181,31 @@ class Intake:
             image_id=key if image else None,
             file_id=None if image else key,
             file_name=name,
-            file_size=obj.get("size", 0),
+            file_size=obj.get("size", 0)
+            if type(obj.get("size")) is int and 0 <= obj["size"] < 2**63
+            else 0,
             kind=kind,
-            index_text="\n".join(
-                [name, obj.get("first_page", ""), obj.get("header", "")]
-            ).strip(),
+            index_text=self.clean(
+                "\n".join(
+                    [name, obj.get("first_page", ""), obj.get("header", "")]
+                ).strip()
+            ),
         )
         if a.parse_status == "DONE" or ident in self.files:
             return a
+        if self.live and not image:
+            from backend.pipeline.events import keywords
+
+            signal = keywords(text + "\n" + a.index_text, self.rule)
+            if kind not in ("pdf", "xlsx") or (
+                text.strip()
+                and signal["category"] == "other"
+                and not signal["negative"]
+                and not re.search("详见附|如下表", text)
+            ):
+                self.session.add(a)
+                self.session.flush()
+                return a
         try:
             if image:
                 raw = self.ports.image(obj)
@@ -179,19 +214,26 @@ class Intake:
                 a.cached_at = self.now.isoformat()
                 a.local_cache_path = path
                 a.parse_method = "local_ocr"
+                recognized = ""
                 try:
-                    a.parsed_text = self.ports.ocr(raw).strip()
+                    recognized = self.ports.ocr(raw).strip()
+                    a.parsed_text = self.clean(recognized)
                 except Exception:
                     a.parsed_text = ""
-                if len(a.parsed_text) < 12 or re.search("复杂表格|如下表", text):
-                    if self.ports.vision is not missing:
-                        a.parsed_text = self.ports.vision(raw).strip() or a.parsed_text
+                if len(re.sub(r"\s", "", a.parsed_text)) < 12 or re.search(
+                    "复杂表格|如下表", text
+                ):
+                    if self.ports.vision is not missing and recognized == a.parsed_text:
+                        a.parsed_text = (
+                            self.clean(self.ports.vision(raw).strip()) or a.parsed_text
+                        )
                         a.parse_method = "vision"
                     else:
                         raise ValueError
             elif kind in ("pdf", "xlsx", "md", "txt"):
                 url = self.ports.file_url(f"/v2/files/{key}/download_url")
                 a.parsed_text, a.parse_method = document(self.ports.download(url), kind)
+                a.parsed_text = self.clean(a.parsed_text)
                 a.index_text += "\n" + a.parsed_text.partition("\n")[0]
             if a.parsed_text.strip():
                 a.parse_status = "DONE"
@@ -232,8 +274,32 @@ class Intake:
         files = [
             f
             for f in talk.get("files", [])
-            if not f.get("name", f.get("file_name", "")).lower().endswith(".mp3")
+            if not f.get("name", f.get("file_name", ""))
+            .strip()
+            .lower()
+            .endswith(".mp3")
         ]
+        strict = bool(self.live and not manual)
+        urls = None
+        if strict:
+            urls = [
+                (provider, nid, url)
+                if self.clean(nid) == nid
+                else ("other_web", digest(url), "")
+                for provider, nid, url in links(text, strict=True)
+            ]
+            raw = text = self.clean(text)
+            # Signed URLs, profile data and unused upstream fields never reach SQL.
+            payload = dict(
+                topic_id=key,
+                title=self.clean(decode(payload.get("title", ""))),
+                create_time=payload["create_time"],
+                sticky=payload.get("sticky", False),
+                text=text,
+                notes=[nid for _, nid, _ in urls],
+                images=[item["image_id"] for item in images],
+                files=[item["file_id"] for item in files],
+            )
         fingerprint = digest(
             dump(
                 [
@@ -243,8 +309,15 @@ class Intake:
                         text,
                         flags=re.IGNORECASE,
                     ),
-                    [(str(x["file_id"]), x.get("name")) for x in files],
+                    [
+                        (
+                            str(x["file_id"]),
+                            self.clean(x.get("name", x.get("file_name", ""))),
+                        )
+                        for x in files
+                    ],
                     [str(x["image_id"]) for x in images],
+                    *([payload["notes"]] if strict else []),
                 ]
             )
         )
@@ -311,7 +384,8 @@ class Intake:
         ]
         unread = []
         try:
-            urls = list(links(text))
+            if urls is None:
+                urls = list(links(text))
         except ValueError:
             urls = []
             unread.append("链接无效")

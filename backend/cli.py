@@ -1,5 +1,7 @@
 import argparse
 import json
+import os
+import re
 from datetime import datetime
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -68,10 +70,22 @@ def stats(session, run_id=None):
     return by_day
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        if not re.match(r"[\u4e00-\u9fff]", message):
+            message = "参数无效，请使用完整选项并核对取值"
+        self.exit(2, "错误 " + message + "\n")
+
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = Parser(allow_abbrev=False)
     cmds = parser.add_subparsers(dest="action", required=True)
     batch = cmds.add_parser("run", allow_abbrev=False)
+    batch.add_argument(
+        "--live-zsxq", action="store_true", help="启用授权星球及本地富化"
+    )
+    batch.add_argument("--max-pages", action="append", help="仅可收紧本轮星球总页数")
+    cmds.add_parser("setup-zsxq", allow_abbrev=False)
     batch.add_argument(
         "--live-llm",
         action="store_true",
@@ -81,6 +95,12 @@ def main():
         "--live-market", action="store_true", help="接入同花顺和东财，按配置查询公告"
     )
     doctor = cmds.add_parser("doctor", allow_abbrev=False)
+    doctor.add_argument(
+        "--check-zsxq", action="store_true", help="检查星球扩展并只读探测首组登录"
+    )
+    doctor.add_argument(
+        "--static-only", action="store_true", help="只检查星球配置、版本与扩展"
+    )
     doctor.add_argument(
         "--check-market", action="store_true", help="轻量只读探测同花顺行情"
     )
@@ -111,17 +131,61 @@ def main():
     rollback.add_argument("--baseline", required=True)
     args = parser.parse_args()
     checking = args.action == "doctor"
-    if checking or (args.action == "run" and (args.live_llm or args.live_market)):
+    setup = args.action == "setup-zsxq"
+    zsxq = args.check_zsxq if checking else args.action == "run" and args.live_zsxq
+    pages = None
+    if args.action == "run":
+        if args.version < 1 or args.version >= 2**63:
+            parser.error("版本必须为正整数且在存储范围内")
+        if args.max_pages:
+            if (
+                not zsxq
+                or len(args.max_pages) != 1
+                or not re.fullmatch("[1-9]|1[0-5]", args.max_pages[0])
+            ):
+                parser.error("页数须与完整 --live-zsxq 合用，取 1 到 15")
+            pages = int(args.max_pages[0])
+        if os.getenv("NOTIFIER_CHANNEL", "none").lower() != "none":
+            parser.error("通知必须关闭")
+    if (
+        checking
+        and args.static_only
+        and (not zsxq or args.check_market or args.check_llm)
+    ):
+        parser.error("仅单独检查星球时可跳过登录探测")
+    if (
+        checking
+        or setup
+        or (args.action == "run" and (args.live_llm or args.live_market or zsxq))
+    ):
         from backend.adapters.live_config import load_live
+        from backend.adapters.zsxq_setup import SetupError, prepare
 
         try:
-            market = args.check_market if checking else args.live_market
-            llm = args.check_llm if checking else args.live_llm
-            static = checking and not (market or llm)
-            config = load_live(print, market=market, llm=llm or static, static=static)
+            market = args.check_market if checking else not setup and args.live_market
+            llm = args.check_llm if checking else not setup and args.live_llm
+            static = checking and not (market or llm or zsxq)
+            config = load_live(
+                print,
+                market=market,
+                llm=llm or static,
+                static=static,
+                zsxq=zsxq,
+                setup=setup,
+                max_pages=pages,
+            )
             if config is None:
                 parser.error("配置检查失败，已停止")
+            if setup or zsxq:
+                prepare(config.opencli, install=setup)
+                if setup:
+                    return
             if checking:
+                if zsxq and not args.static_only:
+                    from backend.adapters.zsxq import probe_zsxq
+
+                    if not probe_zsxq(config):
+                        parser.exit(1)
                 if args.check_market:
                     from backend.adapters.financial import probe_market
 
@@ -142,18 +206,22 @@ def main():
                 if run is None:
                     print("盘前无新增事件")
                     return
+                if zsxq:
+                    for gap in json.loads(run.gaps_json):
+                        if gap.startswith("星球缺页"):
+                            print(gap)
                 if market:
                     print("行情批次 · " + ("标准模型" if llm else "本地模拟阅读"))
                     for gap in json.loads(run.gaps_json):
                         if "暂停技术精选" in gap or "公告未查全" in gap:
                             print(gap)
                 print(f"报告位于数据目录 reports/{run.run_id}.html")
+        except SetupError as exc:
+            parser.error(str(exc))
         except Exception:
             parser.error("本地执行失败，请核对目录、依赖、账本及批次参数")
         return
     if args.action in ("mcp", "diagnose", "propose", "approve", "rollback"):
-        import os
-
         from backend import evolution
 
         if not os.getenv("LONEWOLF_DATA_DIR"):
@@ -186,8 +254,6 @@ def main():
             parser.error("请核对参数、规则和本地数据")
         return
     if args.action in ("web", "backup", "restore"):
-        import os
-
         if not os.getenv("LONEWOLF_DATA_DIR"):
             parser.error("需要独立数据目录")
         try:
@@ -244,7 +310,19 @@ def main():
         print(Data().path(f"reports/{run.run_id}.html"))
         return
     if args.action == "run":
-        run = execute(session_type=args.session, report_version=args.version)
+        from backend.adapters.ports import Settings
+
+        try:
+            settings = Settings.environment().model_copy(
+                update=dict(zsxq=False, group="offline")
+            )
+            run = execute(
+                session_type=args.session,
+                report_version=args.version,
+                settings=settings,
+            )
+        except (OSError, ValueError):
+            parser.error("请核对离线保护、参数和本地目录")
         print(Data().path(f"reports/{run.run_id}.html"))
         return
     with Session(Data().engine) as session:

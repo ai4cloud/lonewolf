@@ -143,7 +143,7 @@ class Financial:
                 return obj["data"]
             if code != "4001" or status not in (200, 429):
                 raise Gap("同花顺请求失败")
-            reason = obj.get("message", obj.get("reason"))
+            reason = obj.get("message") or obj.get("reason")
             if reason == "daily_limited":
                 # Durable even if rendering or the SQLite transaction later fails.
                 marker = self.reserve if backup else self.primary
