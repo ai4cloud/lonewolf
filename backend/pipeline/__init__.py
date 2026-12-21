@@ -49,7 +49,11 @@ def execute(
     if live:
         if technical != bool(live.market_key) or ports or settings or now or run_date:
             raise ValueError("真实接入需明确授权对应模式")
-        settings = Settings(announcements=live.announcements)
+        settings = Settings(
+            announcements=live.announcements,
+            zsxq=bool(live.groups),
+            max_pages=live.pages,
+        )
         ports = Ports(fast=live.fast, deep=live.deep)
     settings = settings or Settings.environment()
     ports = ports or Ports()
@@ -69,7 +73,7 @@ def execute(
     with (
         workspace(live) as (data, stack),
         Session(data.engine, expire_on_commit=False) as session,
-        ThreadPoolExecutor(max_workers=2) as pool,
+        ThreadPoolExecutor(max_workers=3 if live and live.groups else 2) as pool,
     ):
         session.exec(text("BEGIN IMMEDIATE"))
         config = rules()
@@ -123,20 +127,34 @@ def execute(
                 config["event_filter"]["deep_research_budget_max"],
                 run,
             )
+            if live.vision_hashes:
+                ports.vision = meter.vision
         else:
             meter = Meter(session, run, settings.budget)
-        intake = Intake(session, data, ports, now, settings.group, gaps)
-        cp = collect(
+        intake = Intake(
             session,
-            settings,
+            data,
             ports,
             now,
-            intake.ingest,
-            config["sync"]["clock_skew_seconds"],
+            settings.group,
+            gaps,
+            live=live if live and live.groups else None,
+            rule=config["event_filter"],
         )
-        if cp.gap_note:
-            gaps.append("星球缺页 " + cp.gap_note)
-        intake.inbox(live)
+        skew = config["sync"]["clock_skew_seconds"]
+        if live and live.groups:
+            from backend.adapters.zsxq import collect_groups
+
+            checkpoints = collect_groups(
+                session, settings, ports, now, intake, skew, live, pool
+            )
+            cp = next((item for item in checkpoints if item.gap_note), checkpoints[0])
+        else:
+            cp = collect(session, settings, ports, now, intake.ingest, skew)
+            if cp.gap_note:
+                gaps.append("星球缺页 " + cp.gap_note)
+            checkpoints = [cp]
+            intake.inbox(live)
         latest = select(func.max(Topic.id)).group_by(Topic.topic_id)
         for topic in session.exec(
             select(Topic).where(
@@ -153,9 +171,13 @@ def execute(
         if technical and session_type == "morning":
             if financial and financial.rejected:
                 gaps.append("拒绝 2004，公告未查全")
-            if not (financial and coverage["failed"]) and not any(
-                e.event_direction == "NEGATIVE_UPDATE" or e.status == "RESEARCHED"
-                for e in events
+            if (
+                not (live and live.groups)
+                and not (financial and coverage["failed"])
+                and not any(
+                    e.event_direction == "NEGATIVE_UPDATE" or e.status == "RESEARCHED"
+                    for e in events
+                )
             ):
                 return None
             if (
@@ -175,6 +197,7 @@ def execute(
                 announcements=coverage,
                 market_ready=("background" in report) if jobs else None,
                 checkpoint=cp.model_dump(),
+                checkpoints=[c.model_dump() for c in checkpoints],
                 inputs=len(intake.inputs),
             )
         )

@@ -39,6 +39,10 @@ class Live:
     announcements: bool = False
     download_host: str = ""
     secrets: tuple[str, ...] = field(default=(), repr=False)
+    opencli: Path | None = field(default=None, repr=False)
+    groups: tuple[str, ...] = field(default=(), repr=False)
+    pages: int = 15
+    vision_hashes: tuple[str, ...] = field(default=(), repr=False)
 
     def scrub(self, text):
         keys = (
@@ -130,12 +134,33 @@ def positive(value):
     return number
 
 
-def load_live(report, *, market=False, llm=True, static=False):
+def load_live(
+    report,
+    *,
+    market=False,
+    llm=True,
+    static=False,
+    zsxq=False,
+    setup=False,
+    max_pages=None,
+):
     raw = os.getenv("LONEWOLF_DATA_DIR", "")
     try:
         if not raw or not Path(raw).is_absolute():
             raise ValueError
         root = safe_path(Path(raw))
+        if zsxq or setup:
+            from backend.adapters.zsxq_setup import local as local_path
+
+            local_path(root)
+            for name in ("inbox", "reports", "cache", "memory/supply_chains"):
+                directory = safe_path(root / name)
+                if directory.exists() and not directory.is_dir():
+                    raise ValueError
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                db = safe_path(root / ("workbench.sqlite" + suffix))
+                if db.is_dir():
+                    raise ValueError
         cwd = Path.cwd()
         home = Path.home().resolve()
         local = cwd == home and home / ".local/share" in root.resolve().parents
@@ -177,19 +202,58 @@ def load_live(report, *, market=False, llm=True, static=False):
             for stage in STAGES
         )
     for name, expected in dict(
-        ZSXQ_ENABLED="false",
+        ZSXQ_ENABLED="true" if zsxq else "false",
         NOTIFIER_CHANNEL="none",
         LONEWOLF_OFFLINE="true",
         LONEWOLF_MOCK="true",
     ).items():
-        default = expected if name.startswith("LONEWOLF_") else ""
+        default = "false" if name == "ZSXQ_ENABLED" else expected
         check(
             values.get(name, default).lower() == expected
             and os.getenv(name, expected).lower() == expected,
-            f"星球、通知须关闭，离线模拟保护须开启 {name}={expected}",
+            f"接入授权、通知关闭与离线保护 {name}={expected}",
+        )
+    binary, groups, pages = None, (), 15
+    vision = values.get("ZSXQ_VISION_ENABLED", "false").lower()
+    vision_hashes = ()
+    if vision != "false":
+        vision_hashes = tuple(values.get("ZSXQ_VISION_SHA256", "").split(","))
+        check(
+            vision == "true"
+            and zsxq
+            and llm
+            and values.get("FAST_LLM_BASE_URL") == DS
+            and values.get("FAST_LLM_MODEL") == "deepseek-flash"
+            and all(re.fullmatch("[0-9a-f]{64}", item) for item in vision_hashes),
+            "视觉需星球与标准模型联合授权、deepseek-flash 和逐图 SHA256 白名单",
+        )
+    if zsxq or setup:
+        from backend.adapters.zsxq_setup import executable
+
+        try:
+            binary = executable(values.get("OPENCLI_BIN", "opencli"))
+        except (ValueError, OSError):
+            check(False, "OPENCLI_BIN 须为 opencli 或安全的可执行绝对路径")
+        limit = values.get("ZSXQ_MAX_PAGES_PER_RUN", "15")
+        if not re.fullmatch(r"[1-9]|1[0-5]", limit):
+            check(False, "星球页数须为 1 到 15")
+        else:
+            pages = int(limit)
+        if max_pages is not None:
+            check(
+                type(max_pages) is int and 1 <= max_pages <= pages,
+                "命令行页数只能收紧配置",
+            )
+            pages = max_pages
+    if zsxq:
+        ids = values.get("ZSXQ_GROUP_IDS") or values.get("ZSXQ_GROUP_ID", "")
+        groups = tuple(dict.fromkeys(ids.split(",")))
+        check(
+            all(re.fullmatch("[0-9]+", g) for g in groups),
+            "星球编号须为英文逗号分隔的纯数字",
         )
     flag = "ANNOUNCEMENT_FETCH_ENABLED"
-    announcements = values.get(flag, "").lower()
+    announcements = values.get(flag, "false" if zsxq or setup else "").lower()
     allowed = {"true", "false"} if market else {"false"}
     check(
         announcements in allowed and os.getenv(flag, "false").lower() in allowed,
@@ -225,11 +289,19 @@ def load_live(report, *, market=False, llm=True, static=False):
         backup_key=backup if market else "",
         announcements=market and announcements == "true",
         download_host=host,
-        secrets=tuple(v for k, v in values.items() if k.endswith("_API_KEY") and v),
+        secrets=tuple(
+            v for k, v in values.items() if k.endswith(("_API_KEY", "_TOKEN")) and v
+        ),
+        opencli=binary,
+        groups=groups,
+        pages=pages,
+        vision_hashes=vision_hashes,
     )
     if not llm:
         return (
-            Live(root, None, None, Decimal(0), **options) if valid and market else None
+            Live(root, None, None, Decimal(0), **options)
+            if valid and (market or zsxq or setup)
+            else None
         )
     routes = []
     for stage in STAGES:

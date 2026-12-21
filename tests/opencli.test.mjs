@@ -24,3 +24,28 @@ test("TC01 injected commands use encoded cursor and string file ID", async () =>
   assert.equal(calls[1],"/v2/files/"+id+"/download_url");
   await assert.rejects(commands["file-url"](null,{id:"../escape"}));
 });
+
+test("B302 ejected browser contract uses raw text and refuses malformed cursors", async () => {
+  const commands = {};
+  const cli = cmd => commands[cmd.name]=cmd;
+  register(cli, undefined, "cookie");
+  file(cli, undefined, "cookie");
+  const observed = [];
+  const page = {evaluate: async expression => {
+    const fetch = async (url, init) => {
+      observed.push(url);
+      assert.equal(init.credentials, "include");
+      assert.equal(init.redirect, "error");
+      return {ok:true,text:async ()=>'{"succeeded":true}'};
+    };
+    return Function("fetch", "return " + expression)(fetch);
+  }};
+  const call = args => commands.sync.func(page,args);
+  for (const cursor of ["x&scope=all", "2026-12-20", ""]) {
+    await assert.rejects(call({group:"111", cursor}));
+  }
+  await call({group:"111"});
+  await commands["file-url"].func(page,{id:"9"});
+  assert.equal(commands.sync.strategy,"cookie");
+  assert.deepEqual(observed,["https://api.zsxq.com/v2/groups/111/topics?scope=all&count=20","https://api.zsxq.com/v2/files/9/download_url"]);
+});

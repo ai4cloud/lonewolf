@@ -763,3 +763,28 @@ def test_b207_date_cursor(data, api, cli):
         "run", "--live-market", "--session", "morning", "--version", "3"
     )
     assert "公告未查全" in rows(Run)[-1].brief
+
+
+def test_b300_latest_forecast_name(data, api):
+    from backend.adapters.eastmoney import RiskPages
+
+    pages = RiskPages(3, load_live(lambda _: None, market=True, llm=False))
+    latest = api.risk[FORECAST][0] | {"SECURITY_NAME_ABBR": "*ST模拟"}
+    pages.results[FORECAST] = [
+        latest,
+        latest
+        | dict(
+            NOTICE_DATE="2026-12-17", SECURITY_NAME_ABBR="模拟", PREDICT_TYPE="预减"
+        ),
+    ]
+    result = pages.merge(DAY, "2027-01-17")["000001"]
+    assert (result["st"], result["forecast"]) == ("*ST", "预增")
+
+
+def test_b300_empty_message_daily_limit(data, api, cli):
+    api.replies[DAILY] = [
+        httpx.Response(429, json=dict(code=4001, message="", reason="daily_limited"))
+    ]
+    cli("run", "--live-market")
+    assert rows(SourceDay)[0].daily_limited
+    assert len(calls(api)) == 1

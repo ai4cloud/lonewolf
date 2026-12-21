@@ -24,7 +24,7 @@
 
 手动复现请看 [M1a 阅读](./docs/M1A_OFFLINE.md)、[M1b 行情](./docs/M1B_OFFLINE.md)、[M2 工作台](./docs/M2_OFFLINE.md) 和 [M3 诊断](./docs/M3_OFFLINE.md)。
 
-需要手动接入时，请另建独立数据目录，参考 [Batch 1 标准模型](./docs/LIVE_BATCH1.md) 与 [Batch 2 行情、排雷和公告](./docs/LIVE_BATCH2.md)。两批接入均只做了离线协议验收。
+需要手动接入时，请另建独立数据目录，参考 [Batch 1 标准模型](./docs/LIVE_BATCH1.md)、[Batch 2 行情、排雷和公告](./docs/LIVE_BATCH2.md) 与 [Batch 3 星球和本地富化](./docs/LIVE_BATCH3.md)。三批接入均只做了离线协议验收。
 
 ## 项目定位
 

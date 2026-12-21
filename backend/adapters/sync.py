@@ -13,7 +13,21 @@ def instant(value):
     return dt.astimezone(UTC)
 
 
-def collect(session, settings, ports, now, ingest, skew_seconds):
+def stop_reason(response):
+    codes = {str(response.get(key)) for key in ("status", "code")}
+    if codes & {"429", "1059"}:
+        return "RATE_LIMITED"
+    if codes & {"401", "403", "1001"} or response.get("logged_in") is False:
+        return "AUTH_EXPIRED"
+    if response.get("succeeded") is False or response.get("status", 200) != 200:
+        return "响应异常"
+    data = response.get("resp_data")
+    if isinstance(data, dict) and data.get("logged_in") is False:
+        return "AUTH_EXPIRED"
+    return ""
+
+
+def collect(session, settings, ports, now, ingest, skew_seconds, *, client=None):
     group = settings.group
     cp = session.get(Checkpoint, group) or Checkpoint(group_id=group)
     session.add(cp)
@@ -42,14 +56,11 @@ def collect(session, settings, ports, now, ingest, skew_seconds):
             ports.sleep(random.uniform(2.5, 5))
         try:
             response = ports.page(group, cp.resume_cursor)
-            codes = {str(response.get(key)) for key in ("status", "code")}
-            if codes & {"429", "1059"}:
-                cp.last_run_status = cp.gap_note = "RATE_LIMITED"
+            reason = stop_reason(response)
+            if reason in ("RATE_LIMITED", "AUTH_EXPIRED"):
+                cp.last_run_status = cp.gap_note = reason
                 break
-            if codes & {"401", "403", "1001"} or response.get("logged_in") is False:
-                cp.last_run_status = cp.gap_note = "AUTH_EXPIRED"
-                break
-            if response.get("succeeded") is False or response.get("status", 200) != 200:
+            if reason:
                 raise ValueError
             page = response.get("resp_data", response)["topics"]
             if not isinstance(page, list):
@@ -69,13 +80,13 @@ def collect(session, settings, ports, now, ingest, skew_seconds):
                     for item in talk.get(collection, []):
                         if key == "file_id" and item.get(
                             "name", item.get("file_name", "")
-                        ).lower().endswith(".mp3"):
+                        ).strip().lower().endswith(".mp3"):
                             continue
                         if not isinstance(item.get(key), str):
                             raise ValueError
             cp.pages_fetched += 1
         except Exception:
-            cp.gap_note = "网络中断或响应异常"
+            cp.gap_note = (client and client.stopped) or "网络中断或响应异常"
             break
         for stamp, t in rows:
             if stamp >= floor:
@@ -83,6 +94,11 @@ def collect(session, settings, ports, now, ingest, skew_seconds):
                 cp.new_topics_count += change == "new"
                 cp.revisions += change == "revision"
         rows = [(stamp, t) for stamp, t in rows if not t.get("sticky")]
+        if client and client.stopped:
+            cp.gap_note = client.stopped
+            if client.stopped in ("AUTH_EXPIRED", "RATE_LIMITED"):
+                cp.last_run_status = client.stopped
+            break
         if (rows and rows[-1][0] <= floor) or (not page and not old):
             cp.continuous_watermark_time = cp.upper
             cp.resume_cursor = cp.lower = cp.upper = None

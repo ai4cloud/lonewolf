@@ -81,7 +81,7 @@ def render(session, run, events, cp, gaps, rule, technical=None):
     lines = [
         f"{run.cutoff} · 本人单聊预览 · 星球 {cp.last_run_status} "
         + (
-            "有缺页"
+            "有缺页 " + " · ".join(g for g in gaps if g.startswith("星球缺页"))
             if cp.gap_note
             else "未启用"
             if cp.last_run_status == "DISABLED"
