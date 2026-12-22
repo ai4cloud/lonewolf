@@ -24,6 +24,10 @@ class Gap(Exception):
     pass
 
 
+class DumpInvalid(Gap):
+    pass
+
+
 class Bar(Strict):
     ticker: str = Field(pattern=r"^[0-9]{6}$")
     trade_date: str
@@ -318,23 +322,29 @@ def normalize(raw, day, config):
 def _duck(data, path, **request):
     path = data.path(path)
     python = os.getenv("LONEWOLF_DUCKDB_PYTHON", sys.executable)
-    proc = subprocess.run(
-        [python, "-IB", str(Path(__file__).with_name("duck_worker.py")), str(path)],
-        input=dump(request),
-        text=True,
-        capture_output=True,
-        timeout=600 if "ingest" in request else 120,
-        cwd=path.parent,
-        env={
-            "TMPDIR": str(path.parent),
-            "HOME": str(path.parent),
-            "LONEWOLF_DATA_DIR": str(data.root),
-        },
-    )
-    if proc.returncode:
-        raise Gap("DuckDB 离线读写失败，请检查本地解释器与数据")
-    if "write" not in request:
-        return json.loads(proc.stdout)
+    try:
+        proc = subprocess.run(
+            [python, "-IB", str(Path(__file__).with_name("duck_worker.py")), str(path)],
+            input=dump(request),
+            text=True,
+            capture_output=True,
+            timeout=600 if "ingest" in request else 120,
+            cwd=path.parent,
+            env={
+                "TMPDIR": str(path.parent),
+                "HOME": str(path.parent),
+                "LONEWOLF_DATA_DIR": str(data.root),
+            },
+        )
+        if not proc.returncode:
+            return None if "write" in request else json.loads(proc.stdout)
+        if proc.returncode == 2 and "ingest" in request:
+            for reason in ("incoming_invalid", "actions_invalid", "factors_invalid"):
+                if proc.stdout == reason + "\n":
+                    raise DumpInvalid(reason)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    raise Gap("DuckDB 离线读写失败，请检查本地解释器与数据")
 
 
 def latest_live_day(data):
@@ -358,20 +368,15 @@ def prepare_dump(data, raw, day, config):
             limit_codes=raw["limit_codes"],
         ),
     )
-    if report["latest"] != day:
-        raise Gap("最新交易日与运行日不符")
-    if (
-        len(report["amounts"]) != 20
-        or [x[0] for x in report["amounts"]]
-        != sorted(x["trade_date"] for x in raw["index_daily"])[-20:]
-    ):
-        raise Gap("温度计成交额日期不完整")
+    if report["latest"] != day or len(report["amounts"]) != 20:
+        raise DumpInvalid("incoming_invalid")
     amounts = [Decimal(str(x[1])) for x in report["amounts"]]
     raw["breadth"].update(
         turnover_billion=float(amounts[-1]), avg20=float(sum(amounts) / 20)
     )
     raw["bars"] = report["bars"]
     raw["universe"] = [x["ticker"] for x in raw["bars"]]
+    return [x[0] for x in report["amounts"]]
 
 
 def read_market(data, tickers=None):

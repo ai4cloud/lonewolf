@@ -235,7 +235,6 @@ class Financial:
         self.policy = policy
         self.lock = RLock()
         self.rejected = False
-        self.dumps = {}
         self.primary = safe_path(config.root / "cache" / (day + ".primary-limit"))
         self.reserve = safe_path(config.root / "cache" / (day + ".backup-limit"))
         self.limited = limited or self.primary.exists()
@@ -304,9 +303,11 @@ class Financial:
         day = date.fromisoformat(self.day).isoformat()
         if kind not in DUMPS:
             raise ValueError
-        cache = self.config.root / "cache"
+        # Reads validate each leaf in artifact(). Replacements and unlinks
+        # operate on the directory entries without following existing links.
+        cache = safe_path(self.config.root / "cache")
         name = f"{day}.{kind}"
-        return safe_path(cache / f"{name}.parquet"), safe_path(cache / f"{name}.json")
+        return cache / f"{name}.parquet", cache / f"{name}.json"
 
     def restore_dump(self, kind, dest):
         try:
@@ -325,37 +326,33 @@ class Financial:
         dest.unlink(missing_ok=True)
         return False
 
-    def remember_dumps(self):
-        for kind, (dest, hit) in self.dumps.items():
-            if hit:
-                continue
-            try:
-                cached, manifest = self.cache_paths(kind)
-                cached.parent.mkdir(mode=0o700, exist_ok=True)
-                actual = dump_fingerprint(dest)
-                staged_meta = dest.with_suffix(".json")
+    def remember_dump(self, kind, dest):
+        try:
+            cached, manifest = self.cache_paths(kind)
+            cached.parent.mkdir(mode=0o700, exist_ok=True)
+            with TemporaryDirectory(prefix=".dump-", dir=cached.parent) as temp:
+                staged = Path(temp) / cached.name
+                with staged.open("xb") as output:
+                    actual = dump_fingerprint(dest, output)
+                staged_meta = Path(temp) / manifest.name
                 with staged_meta.open("x") as output:
                     json.dump({"day": self.day, "kind": kind, **actual}, output)
-                dest.replace(cached)
+                # Publish the manifest last. A mismatched pair is a cache miss.
+                staged.replace(cached)
                 staged_meta.replace(manifest)
-            except (ValueError, OSError):
-                # The market has already been published. An interrupted pair
-                # is a cache miss because its fingerprint will not match.
-                continue
+        except (ValueError, OSError):
+            raise Gap("行情文件无法写入本地缓存") from None
 
-    def forget_cached_dumps(self):
-        for kind, (_, hit) in self.dumps.items():
-            if hit:
-                try:
-                    _, manifest = self.cache_paths(kind)
-                    manifest.unlink(missing_ok=True)
-                except (ValueError, OSError):
-                    continue
+    def forget_cached_dumps(self, kind):
+        try:
+            _, manifest = self.cache_paths(kind)
+            manifest.unlink(missing_ok=True)
+        except (ValueError, OSError):
+            raise Gap("行情文件缓存无法失效") from None
 
     def download(self, kind, dest, backup):
         dest = safe_path(dest)
         if self.restore_dump(kind, dest):
-            self.dumps[kind] = (dest, True)
             return
         url = self.signed_url(kind, backup)
         transfer = DumpTransfer()
@@ -366,10 +363,10 @@ class Financial:
                     result = transfer.receive(url, stream)
                 except Exception:
                     # Transport errors can include the full signed URL.
+                    result = None
                     break
                 if result == "complete":
-                    self.dumps[kind] = (dest, False)
-                    return
+                    break
                 if attempt == DOWNLOAD_ATTEMPTS - 1:
                     break
                 if result == "expired":
@@ -388,7 +385,9 @@ class Financial:
                     ):
                         break
                     url = replacement
-        raise Gap("行情文件下载失败或响应无效")
+        if result != "complete":
+            raise Gap("行情文件下载失败或响应无效")
+        self.remember_dump(kind, dest)
 
     def prices(self, day, backup):
         # Start over with the reserve only after a primary daily limit.

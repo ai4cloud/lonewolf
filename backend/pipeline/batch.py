@@ -9,6 +9,7 @@ from sqlmodel import select
 
 from backend.adapters.eastmoney import CACHE_VERSION, RiskPages
 from backend.adapters.market import (
+    DumpInvalid,
     Gap,
     fetch,
     normalize,
@@ -116,17 +117,29 @@ def finish(data, session, run, events, config, gaps, jobs, financial=None, ports
         if raw is None:
             raise Gap(source)
         stage = raw.get("stage")
+        daily_kind = "daily-k-10d" if raw.get("delta") else "daily-k"
         try:
-            if stage is not None:
+            daily_dates = (
                 prepare_dump(data, raw, run.run_date, config)
+                if stage is not None
+                else None
+            )
             package = normalize(raw, run.run_date, config)
-        except Gap:
+            if (
+                daily_dates is not None
+                and daily_dates
+                != [x["trade_date"] for x in package["index_daily"]][-20:]
+            ):
+                raise DumpInvalid("incoming_invalid")
+        except DumpInvalid as error:
             if financial:
-                financial.forget_cached_dumps()
+                financial.forget_cached_dumps(
+                    daily_kind
+                    if str(error) == "incoming_invalid"
+                    else "adjustment-factors"
+                )
             raise
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
-            if financial:
-                financial.forget_cached_dumps()
             raise Gap("marketdb validate 字段异常") from None
         tickers = set(session.exec(select(Observation.ticker)))
         for event in events:
@@ -140,7 +153,7 @@ def finish(data, session, run, events, config, gaps, jobs, financial=None, ports
             if e.status == "RESEARCHED"
         ):
             if financial:
-                financial.forget_cached_dumps()
+                financial.forget_cached_dumps(daily_kind)
             raise Gap("候选标的覆盖不足")
         with publish(data, package, sorted(tickers), prepared=stage) as market:
             result = compare(
@@ -155,8 +168,6 @@ def finish(data, session, run, events, config, gaps, jobs, financial=None, ports
             )
             settle(session, market, run.run_date, recorded_on=run.cutoff[:10])
             session.flush()
-        if financial:
-            financial.remember_dumps()
         return result
     except Gap as error:
         reason = f"{error}，仅事件摘要，暂停技术精选和结算"
