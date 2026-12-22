@@ -37,8 +37,11 @@ const event = {
   verification_level: "VERIFIED_FILING",
   event_direction: "NEGATIVE_UPDATE",
   signal_score: 83,
-  source_keys: ["模拟券商::研究团队"],
-  independent_source_count: 2,
+  source_count: 3,
+  source_keys: ["模拟券商::研究团队", "合成券商::甲团队", "测试券商::乙团队"],
+  independent_source_count: 1,
+  original_fact_count: 1,
+  original_fact_basis: "按公告编号去重",
 };
 const series = {
   ticker_name: "测试银行",
@@ -138,7 +141,17 @@ const sources: Record<string, unknown> = {
     ...series,
     ticker_name: "测试科技",
     ticker_names: { "000002": "测试科技" },
-    events: [{ ...event, tickers: ["000002"], fact_summary: "第二标的事件" }],
+    events: [
+      {
+        ...event,
+        tickers: ["000002"],
+        fact_summary: "第二标的事件",
+        source_count: 2,
+        source_keys: event.source_keys.slice(0, 2),
+        verification_level: "CROSS_VERIFIED",
+        original_fact_basis: "暂无公告编号，按合并事件记 1",
+      },
+    ],
   },
   "runs/r/chart/999999": { points: [], signals: [] },
   "portfolio?run_id=r": {
@@ -587,4 +600,22 @@ test("作战室跳图、标的清单切换及同批事件和原文联动", async
   await click("原文");
   expect(dialog.showModal).toHaveBeenCalled();
   expect(dialog.textContent).toContain("第3页");
+});
+
+test("作战室与图下分列署名信源和原始事实，并保留核验等级", async () => {
+  await show();
+  const source = () =>
+    host.querySelector(".research-card .event-source")?.textContent;
+  expect(source()).toContain("署名信源 3 组");
+  expect(source()).toContain("原始事实计数 1（按公告编号去重）");
+  expect(source()).not.toContain("独立信源");
+  await click("测试银行 000001");
+  expect(source()).toContain("署名信源 3 组");
+  expect(source()).toContain("原始事实计数 1（按公告编号去重）");
+  await click("测试科技 000002");
+  expect(source()).toContain("署名信源 2 组");
+  expect(source()).toContain("原始事实计数 1（暂无公告编号，按合并事件记 1）");
+  expect(host.querySelector(".research-card")?.textContent).toContain(
+    "交叉验证"
+  );
 });

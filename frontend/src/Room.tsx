@@ -24,7 +24,10 @@ export type Item = {
   falsification_conditions: unknown[];
   event_direction: string;
   category?: string;
+  source_count?: number;
   independent_source_count?: number;
+  original_fact_count?: number;
+  original_fact_basis?: string;
   source_keys?: string[];
   facts?: { quote: string; level: string; evidence_ref: number }[];
 };
@@ -228,6 +231,7 @@ export function EventCard({
   vote?: string;
 }) {
   const reverse = e.event_direction === "NEGATIVE_UPDATE";
+  const factCount = e.original_fact_count ?? e.independent_source_count;
   return (
     <article className={"research-card" + (reverse ? " reverse" : "")}>
       <div className="event-meta">
@@ -242,11 +246,22 @@ export function EventCard({
         </span>
       </div>
       <p className="event-source">
-        {e.source_keys
-          ?.map((s) => s.split("::").filter(Boolean).join(" / "))
-          .join(" · ") || "署名来源待核"}
-        {e.independent_source_count != null &&
-          " · 独立信源 " + e.independent_source_count}
+        {e.source_count == null
+          ? "署名信源待核"
+          : `署名信源 ${e.source_count} 组`}
+        {!!e.source_keys?.length && (
+          <>
+            {" "}
+            · {e.source_keys.map((key) => key.replace("::", " / ")).join(" · ")}
+          </>
+        )}
+        {factCount != null && (
+          <>
+            {" "}
+            · 原始事实计数 {factCount}（
+            {e.original_fact_basis ?? "计数依据待核"}）
+          </>
+        )}
       </p>
       <h3>{e.fact_summary}</h3>
       {!!e.facts?.length && (

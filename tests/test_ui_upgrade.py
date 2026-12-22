@@ -5,15 +5,16 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from conftest import batch, post, put
+from conftest import batch, notice, post, put, rows
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 from test_market import close, inputs
 
+from backend.adapters.ports import Ports
 from backend.api import CSP, authorize, create_app
 from backend.demo import DAY, market
 from backend.stock_names import resolve
-from backend.store import Filing, StockName, Usage, dump
+from backend.store import Event, Filing, StockName, Usage, dump
 
 
 def client():
@@ -228,3 +229,36 @@ def test_ui01_no_web_startup_writes_and_three_table_whitelist(
         for table in ("stock_names", "pipeline_runs", "snapshot", "llm_usage_log"):
             assert authorize(action, table) == sqlite3.SQLITE_DENY
     assert not Path(target).exists()
+
+
+@pytest.mark.parametrize("with_filing", [False, True])
+def test_ui04_attribution_and_original_facts_are_distinct(with_filing):
+    teams = ["东吴电新", "浙商新兴产业"]
+    if with_filing:
+        teams.append("天风医药杨松团队")
+    run = batch(
+        *(post(i, f"{team} 000001 项目甲中标") for i, team in enumerate(teams)),
+        announcements=with_filing,
+        ports=Ports(announcements=lambda *_: [notice(), notice()]),
+    )
+    (event,) = rows(Event)
+    level = "VERIFIED_FILING" if with_filing else "CROSS_VERIFIED"
+    basis = "按公告编号去重" if with_filing else "暂无公告编号，按合并事件记 1"
+    assert (event.source_count, event.independent_source_count) == (len(teams), 1)
+    assert event.verification_level == level
+    path = f"/api/runs/{run.run_id}"
+    with client() as web:
+        room = web.get(path).json()["events"]
+        chart = web.get(path + "/chart/000001").json()["events"]
+    assert room == chart
+    (projection,) = room
+    assert (
+        projection["source_count"],
+        projection["independent_source_count"],
+        projection["original_fact_count"],
+        projection["original_fact_basis"],
+        projection["verification_level"],
+    ) == (len(teams), 1, 1, basis, level)
+    assert f"署名信源 {len(teams)} 组" in run.html
+    assert f"原始事实计数 1（{basis}）" in run.html
+    assert "独立信源" not in run.html

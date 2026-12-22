@@ -117,8 +117,20 @@ def event_view(event):
         for key, value in event.model_dump().items()
     }
 
+    # The historical field counts distinct announcement IDs or one event cluster.
+    # Keep it intact for existing clients and expose its display meaning separately.
+    facts = result["independent_source_count"]
+    announcements = result["announcement_ids"]
+    if announcements and facts == len(set(announcements)):
+        fact_basis = "按公告编号去重"
+    elif not announcements and facts == 1:
+        fact_basis = "暂无公告编号，按合并事件记 1"
+    else:
+        fact_basis = "计数依据待核"
     return result | dict(
-        assumptions=display_items(result["inferred_impact_and_assumptions"])
+        original_fact_count=facts,
+        original_fact_basis=fact_basis,
+        assumptions=display_items(result["inferred_impact_and_assumptions"]),
     )
 
 

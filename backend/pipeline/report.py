@@ -302,11 +302,18 @@ def render_html(session, run, events, gaps, technical):
         report.append(
             f'<article id="{ident}" class="{"reverse" if reverse else ""}">'
             f"<h3>{human(ticker_list(e['tickers']))} · {human(e['category'])} · {human(e['event_direction'])}</h3>"
-            f"<small>{human(e['verification_level'])} · {human(e['status'])} · {e['signal_score']} 分 · 独立信源 {e['independent_source_count']}</small>"
+            f"<small>{human(e['verification_level'])} · {human(e['status'])} · {e['signal_score']} 分</small>"
         )
         sources = " · ".join(key.replace("::", " / ") for key in e["source_keys"])
+        attribution = f"署名信源 {e['source_count']} 组"
         if sources:
-            report.append(f"<p><small>{escape(sources)}</small></p>")
+            attribution += f" · {sources}"
+        fact_count = (
+            f"原始事实计数 {e['original_fact_count']}（{e['original_fact_basis']}）"
+        )
+        report.append(
+            f"<p><small>{escape(attribution)} · {escape(fact_count)}</small></p>"
+        )
         if technical and e["event_id"] in technical["cards"]:
             report.append(
                 "<details><summary>双组技术记录</summary><pre>"
