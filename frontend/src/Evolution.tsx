@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api, Load, fmt } from "./api";
+import { display, Raw, Structured } from "./presentation";
 
 type Stats = {
   n: number;
@@ -157,12 +158,11 @@ export function Evolution() {
                 >
                   运行 L3 样本外检验
                 </button>
-                <details>
-                  <summary>已批条文与未通过的检验记录</summary>
-                  <pre>
-                    {JSON.stringify([...d.playbook, ...d.audit], null, 2)}
-                  </pre>
-                </details>
+                <h3>已批 L2 条文</h3>
+                <Structured value={d.playbook} />
+                <h3>审计记录</h3>
+                <Structured value={d.audit} />
+                <Raw value={{ playbook: d.playbook, audit: d.audit }} />
               </article>
             </div>
             <h2>信源诊断 · L1</h2>
@@ -209,7 +209,8 @@ export function Evolution() {
                 <pre>{c.yaml_diff}</pre>
                 <details open>
                   <summary>归因与检验证据</summary>
-                  <pre>{JSON.stringify(c.evidence, null, 2)}</pre>
+                  <Structured value={c.evidence} />
+                  <Raw value={c.evidence} />
                 </details>
                 {c.rules_version === d.version ? (
                   <button
@@ -231,7 +232,7 @@ export function Evolution() {
             {[...d.history].reverse().map((h) => (
               <article key={h.version}>
                 <h3>
-                  {h.version} · {h.action} {h.target}
+                  {h.version} · {display(h.action)} {h.target}
                 </h3>
                 <p>{h.approved_at}</p>
                 {h.version === d.version ? (

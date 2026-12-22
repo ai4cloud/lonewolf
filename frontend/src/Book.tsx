@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { fmt, Load } from "./api";
+import { display, Metric, Names, Raw, stock } from "./presentation";
 type Metrics = {
   path: string;
   excess: number;
@@ -26,10 +27,17 @@ type Arm = {
 type Pair = { ticker: string; event_id: string; group: string; A: Arm; B: Arm };
 type Ledger = {
   pairs: Pair[];
+  ticker_names?: Names;
+  pending_settlements?: Record<string, number>;
   snapshot: { rules_version: string } | null;
   totals: Record<
     string,
-    { total: number; missed: number; waiting: number; ratio: number | null }
+    {
+      total: number;
+      missed: number;
+      waiting: number;
+      ratio: number | null;
+    }
   >;
 };
 const arms = ["A", "B"] as const;
@@ -53,16 +61,54 @@ export function Book({
         return (
           <>
             <h2>双组观察 · 规则 {data.snapshot?.rules_version ?? "未冻结"}</h2>
-            <div className="grid gap-3 md:grid-cols-2">
-              {Object.entries(data.totals).map(([k, t]) => (
-                <p key={k}>
-                  {k[0]} 组 · {k.endsWith("all") ? "全部观察" : "精选"}
-                  &emsp;未成交 {t.missed}/{t.total}（{fmt(t.ratio, 100)}
-                  %）&emsp;等待 {t.waiting}
+            <div className="metrics">
+              {arms.map((arm) => (
+                <Metric
+                  key={arm}
+                  label={arm + " 组精选"}
+                  value={data.totals[arm + "_picks"]?.total ?? 0}
+                />
+              ))}
+              <Metric
+                label="精选未成交率"
+                value={arms
+                  .map((arm) => {
+                    const ratio = data.totals[arm + "_picks"]?.ratio;
+                    return (
+                      arm +
+                      " " +
+                      (ratio == null ? "—" : (ratio * 100).toFixed(1) + "%")
+                    );
+                  })
+                  .join(" / ")}
+              />
+              <Metric
+                label="精选待结算"
+                value={arms
+                  .map(
+                    (arm) =>
+                      arm +
+                      " " +
+                      (data.pending_settlements?.[arm + "_picks"] ??
+                        data.totals[arm + "_picks"]?.waiting ??
+                        0)
+                  )
+                  .join(" / ")}
+              />
+            </div>
+            <details>
+              <summary>全部观察与精选执行口径</summary>
+              {Object.entries(data.totals).map(([key, values]) => (
+                <p key={key}>
+                  {key[0]} 组 · {key.endsWith("_all") ? "全部观察" : "精选"}
+                  {" · 未成交 "}
+                  {values.missed}/{values.total}
+                  {" · 等待开盘 "}
+                  {values.waiting}
                 </p>
               ))}
-            </div>
-            <nav className="flex flex-wrap gap-2">
+            </details>
+            <nav className="filters" aria-label="账本筛选">
               {[
                 "全部",
                 "共同",
@@ -78,7 +124,7 @@ export function Book({
                   aria-pressed={k === filter}
                   onClick={() => set(k)}
                 >
-                  {k}
+                  {display(k)}
                 </button>
               ))}
             </nav>
@@ -87,7 +133,7 @@ export function Book({
               <article key={p.event_id}>
                 <h3>
                   <button className="primary" onClick={() => open(p.ticker)}>
-                    {p.ticker} ↗
+                    {stock(p.ticker, data.ticker_names?.[p.ticker])} ↗
                   </button>
                   &emsp;{p.group}
                 </h3>
@@ -96,14 +142,15 @@ export function Book({
                   return (
                     <section key={k}>
                       <h3>
-                        {k} 组 · {a.pool}&emsp;排名 {a.rank ?? "—"}&emsp;
-                        {a.state}
+                        {k} 组 · {display(a.pool)}&emsp;排名 {a.rank ?? "—"}
+                        &emsp;
+                        {display(a.state)}
                       </h3>
                       <p>
-                        {a.reasons.join(" / ")}&emsp;信号收盘{" "}
+                        {a.reasons.map(display).join(" / ")}&emsp;信号收盘{" "}
                         {fmt(a.signal_close)}
                         &emsp;次日开盘 {fmt(a.next_open)}&emsp;执行{" "}
-                        {a.execution}
+                        {display(a.execution)}
                       </p>
                       <div className="scroll">
                         <table>
@@ -138,18 +185,18 @@ export function Book({
                                         ? "停牌 · 估值陈旧"
                                         : w?.valuation === "VALUED"
                                         ? "已估值"
-                                        : w?.valuation ?? "待结算"}
+                                        : display(w?.valuation ?? "待结算")}
                                     </td>
                                     <td>
                                       {track === "close_metrics"
-                                        ? "signal_close"
-                                        : "next_open"}
+                                        ? "信号收盘"
+                                        : "次日开盘"}
                                     </td>
                                     <td>{fmt(m?.excess, 100)}</td>
                                     <td>{fmt(m?.mfe, 100)}</td>
                                     <td>{fmt(m?.mae, 100)}</td>
                                     <td>{fmt(m?.drawdown, 100)}</td>
-                                    <td>{m?.path ?? "—"}</td>
+                                    <td>{display(m?.path ?? "—")}</td>
                                   </tr>
                                 );
                               });
@@ -162,12 +209,7 @@ export function Book({
                 })}
               </article>
             ))}
-            {data.snapshot && (
-              <details>
-                <summary>只读回放 · 冻结输入</summary>
-                <pre>{JSON.stringify(data.snapshot, null, 2)}</pre>
-              </details>
-            )}
+            {data.snapshot && <Raw value={data.snapshot} />}
           </>
         );
       }}

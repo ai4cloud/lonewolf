@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import func, text
 from sqlmodel import Session, select
 
+from backend.adapters.live_config import DS
 from backend.adapters.model import Meter
 from backend.adapters.ports import Ports, Settings
 from backend.adapters.sync import collect
@@ -186,7 +187,7 @@ def execute(
             ):
                 gaps.append("MISSED_OPEN 错过开盘，不计开盘成交")
         report = (
-            finish(data, session, run, events, config, gaps, jobs, financial)
+            finish(data, session, run, events, config, gaps, jobs, financial, ports)
             if technical
             else None
         )
@@ -199,6 +200,26 @@ def execute(
                 checkpoint=cp.model_dump(),
                 checkpoints=[c.model_dump() for c in checkpoints],
                 inputs=len(intake.inputs),
+                display=dict(
+                    mode="live" if live else "demo",
+                    zsxq=bool(live.groups) if live else settings.zsxq,
+                    model=(
+                        "DeepSeek"
+                        if all(
+                            route and route.base_url == DS
+                            for route in (live.fast, live.deep)
+                        )
+                        else "标准模型"
+                        if live.fast
+                        else None
+                    )
+                    if live
+                    else None,
+                    market=technical,
+                    market_as_of=day if jobs and "background" in report else None,
+                    budget_cny=str(live.budget if live else settings.budget),
+                    usage_day=getattr(meter, "day", day),
+                ),
             )
         )
         run.gaps_json = dump(gaps)

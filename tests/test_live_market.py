@@ -29,6 +29,7 @@ from backend.store import (
     Settlement,
     Snapshot,
     SourceDay,
+    StockName,
     Usage,
     Watch,
     rules,
@@ -543,6 +544,14 @@ def test_b206_batch(data, api, cli):
     )
     assert "2026-12-31" in reqs[0].url.params["filter"]
     assert all("000001" not in r.url.query.decode() for r in reqs)
+    (official,) = rows(StockName)
+    assert (official.ticker, official.day, official.name) == ("000001", DAY, "模拟")
+    with TestClient(create_app(), base_url="http://127.0.0.1") as browser:
+        run = rows(Run)[0]
+        assert (
+            browser.get(f"/api/runs/{run.run_id}/chart/000001").json()["ticker_name"]
+            == "模拟"
+        )
     saved = json.loads(rows(SourceDay)[0].risks)["000001"]
     assert saved["forecast"] == "预增" and saved["unlocks"] == [
         dict(day="2026-12-19", pct=2),

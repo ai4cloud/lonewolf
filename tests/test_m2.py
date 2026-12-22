@@ -839,6 +839,14 @@ def test_m206_review_legacy(data, tmp_path, monkeypatch):
     for root in (data.root, dest):
         monkeypatch.setenv("LONEWOLF_DATA_DIR", str(root))
         with TestClient(create_app(), base_url="http://127.0.0.1:8765") as c:
+            before = (root / "workbench.sqlite").read_bytes()
+            assert c.get(run_path(run) + "/health").json() is None
+            assert (root / "workbench.sqlite").read_bytes() == before
+            assert health(c, run)["items"] == []
+            with Data().engine.connect() as db:
+                assert "input_fingerprint" in {
+                    col[1] for col in db.exec_driver_sql("pragma table_info(health)")
+                }
             assert health(c, run)["items"] == []
             assert len(rows(Health)[0].input_fingerprint) == 64
             assert rows(Snapshot)[0].inputs == frozen

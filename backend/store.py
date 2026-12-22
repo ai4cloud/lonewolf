@@ -59,7 +59,7 @@ def safe_path(path):
 
 
 class Data:
-    def __init__(self, *, root=None):
+    def __init__(self, *, root=None, existing=False):
         self.root = safe_path(
             root
             if root is not None
@@ -67,21 +67,29 @@ class Data:
                 os.getenv("LONEWOLF_DATA_DIR", "~/.local/share/lonewolf")
             ).expanduser()
         )
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for directory in ("inbox", "cache", "memory/supply_chains", "reports"):
-            self.path(directory).mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not existing:
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for directory in ("inbox", "cache", "memory/supply_chains", "reports"):
+                self.path(directory).mkdir(mode=0o700, parents=True, exist_ok=True)
         for suffix in ("-journal", "-wal", "-shm"):
             self.path("workbench.sqlite" + suffix)
         db = self.path("workbench.sqlite")
-        self.engine = create_engine(
-            URL.create("sqlite", database=str(db)), poolclass=NullPool
+        url = (
+            URL.create(
+                "sqlite", database=db.as_uri(), query={"mode": "rw", "uri": "true"}
+            )
+            if existing
+            else URL.create("sqlite", database=str(db))
         )
+        self.engine = create_engine(url, poolclass=NullPool)
 
         @event.listens_for(self.engine, "connect")
         def memory_temp(connection, _):
             connection.execute("PRAGMA temp_store=MEMORY")
             connection.execute("PRAGMA foreign_keys=ON")
 
+        if existing:
+            return
         SQLModel.metadata.create_all(self.engine)
         with self.engine.begin() as conn:
             # create_all leaves pre-fingerprint Health tables untouched. A NULL
@@ -153,6 +161,13 @@ class SourceDay(SQLModel, table=True):
     day: str = Field(primary_key=True)
     daily_limited: bool = False
     risks: str | None = None
+
+
+class StockName(SQLModel, table=True):
+    __tablename__ = "stock_names"
+    ticker: str = Field(primary_key=True)
+    day: str = Field(primary_key=True)
+    name: str
 
 
 class Snapshot(SQLModel, table=True):

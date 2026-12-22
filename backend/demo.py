@@ -96,10 +96,10 @@ def demo():
     topics = [
         dict(
             topic_id=str(i) + t,
-            text=f"{team} {t} 模拟项目甲中标",
+            text=f"{team} {name}（{t}） 模拟项目甲中标",
             create_time=now.isoformat(),
         )
-        for t in ["000001", "000002"]
+        for t, name in [("000001", "平安银行"), ("000002", "万科A")]
         for i, team in enumerate(["东吴电新", "浙商新兴产业"])
     ]
     topics.append(
@@ -129,7 +129,9 @@ def add_sample(s, cfg, i, j, source):
         session_type="close",
         report_version=1,
         rules_version=cfg["version"],
-        coverage_json=dump(dict(inputs=1)),
+        coverage_json=dump(
+            dict(inputs=1, display=dict(mode="demo", zsxq=False, market=False))
+        ),
         brief=f"{day} 合成盘后复盘 · 订单事件 {j + 1}",
     )
     s.add(run)

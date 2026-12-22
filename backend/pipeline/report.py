@@ -1,12 +1,19 @@
 """Self-contained local report. User data only enters escaped HTML text."""
 
+import base64
+import hashlib
 import json
 import re
 from html import escape
 
-from sqlmodel import select
-
-from backend.store import Decision, Topic
+from backend.research_view import (
+    decisions,
+    event_view,
+    label,
+    named,
+    structured,
+    summary,
+)
 
 DISCLAIMER = "本项目仅作为个人本地投研辅助、信息整理与复盘学习工具，不包含任何自动实盘下单功能，不构成任何投资建议。"
 
@@ -15,12 +22,19 @@ HEAD = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>LoneWolf · 阅读底稿</title>
 <style>
-body{max-width:900px;margin:auto;padding:2rem 5%;font:16px/1.7 system-ui;color:#153042;background:#f3f6f6;overflow-wrap:anywhere}
-article,section{background:white;padding:1rem 1.6rem;border-radius:10px;margin:1rem 0}
-h1,h2,a{color:#00685f}pre,blockquote{white-space:pre-wrap;font:inherit;margin:1em 0}
+body{max-width:1100px;margin:auto;padding:24px max(4%,12px);font:14px/1.65 "PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;color:#1f2937;background:#f6f7f9;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+article,section,.panel{background:white;padding:12px 16px;border:1px solid #e5e7eb;border-radius:8px;margin:10px 0;box-shadow:0 1px 2px rgb(15 23 42 / 4%)}
+h1,h2,h3,h4{color:#111827;line-height:1.3}a,.brand{color:#0f4c5c}.brand{font-weight:800;letter-spacing:.12em}small,dt,footer{color:#586576}header{border-bottom:1px solid #dce3e9;padding-bottom:14px}h1{font-size:30px;margin:8px 0}pre,blockquote{white-space:pre-wrap;font:inherit;margin:1em 0}
 button,textarea{font:inherit;border:1px solid #aacac7;border-radius:6px;background:white;padding:.3rem .7rem;margin-right:.5rem}
 textarea{width:95%}button:hover,button.active{background:#00685f;color:white}
-:target{outline:3px solid #df9b37}summary,button{cursor:pointer}
+ul{padding-left:20px}dl,dd{margin:0}:target,:focus-visible{outline:2px solid #0d6e6e;outline-offset:2px}summary,button{cursor:pointer}
+.metrics,.brief,.comparison{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.metrics{grid-template-columns:repeat(4,minmax(0,1fr))}.brief article,.metrics section{margin:0}
+.brief article{border-top:3px solid #9babb8}.brief .warn{border-top-color:#b45309}.brief .picks{border-top-color:#0d6e6e}
+.reverse,.brief .reverse{border-color:#efb6b3;border-top:3px solid #dc2626;background:#fff8f7}
+.pending{background:#fffbeb;color:#974709}.comparison>div,.pending{padding:8px 10px;border-radius:5px}
+.comparison>div{background:#f6f7f9}.count{font-size:12px;color:#586576}.metric-value{color:#0f4c5c;font-size:22px;font-weight:700}
+@media(max-width:680px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.brief,.comparison{grid-template-columns:minmax(0,1fr)}article,section,.panel{padding:9px 11px}}
 </style><body>"""
 
 SCRIPT = """<script>
@@ -41,8 +55,20 @@ document.querySelector('#export').onclick=()=>{update();out.select()};
 </script>"""
 
 
+def csp_hash(value):
+    return (
+        "sha256-" + base64.b64encode(hashlib.sha256(value.encode()).digest()).decode()
+    )
+
+
+HEAD = HEAD.replace(
+    "style-src 'unsafe-inline'",
+    f"style-src '{csp_hash(HEAD.split('<style>')[1].split('</style>')[0])}'",
+).replace("script-src 'unsafe-inline'", f"script-src '{csp_hash(SCRIPT[8:-9])}'")
+
+
 def controls(item):
-    return f'<div id="{item}"><button data-action="useful">有用</button><button data-action="noise">噪音</button><button data-action="missed">漏报补录</button></div>'
+    return f'<div id="{escape(item)}"><button data-action="useful">有用</button><button data-action="noise">噪音</button><button data-action="missed">漏报补录</button></div>'
 
 
 def evidence(refs, ident):
@@ -144,69 +170,189 @@ def render(session, run, events, cp, gaps, rule, technical=None):
     lines.extend(["PENDING_REVIEW " + g for g in gaps] or ["已启用渠道无已知缺口"])
     lines.append(DISCLAIMER)
     run.brief = safe("\n".join(lines))
+    render_html(session, run, events, gaps, technical)
+
+
+def human(value):
+    return escape(label(str(value)))
+
+
+def content(value):
+    if isinstance(value, list):
+        return (
+            "<ul>" + "".join(f"<li>{content(item)}</li>" for item in value) + "</ul>"
+            if value
+            else "—"
+        )
+    if isinstance(value, dict):
+        return (
+            "<dl>"
+            + "".join(
+                f"<dt>{human(key)}</dt><dd>{content(item)}</dd>"
+                for key, item in value.items()
+            )
+            + "</dl>"
+        )
+    return "—" if value is None or value == "" else human(value)
+
+
+def render_html(session, run, events, gaps, technical):
+    session.flush()
+    projected = [event_view(e) for e in events]
+    routes = decisions(session, run, projected)
+    coverage = json.loads(run.coverage_json)
+    brief = structured(session, run, projected, gaps, coverage)
+    kpis = summary(session, run, coverage, projected, routes, gaps)
+    names = named(session, run, projected)
+
+    def ticker_list(codes):
+        return (
+            "、".join(
+                f"{names[code]} {code}" if code in names else code for code in codes
+            )
+            or "待识别"
+        )
+
+    def metric(title, value, detail):
+        return f'<section><small>{human(title)}</small><div class="metric-value">{human(value)}</div><small>{human(detail)}</small></section>'
+
+    def fee(key):
+        value = kpis[key]
+        if value is None:
+            return "—"
+        whole, _, fraction = value.partition(".")
+        return f"¥{whole}.{fraction.ljust(2, '0')}"
+
+    def brief_list(items):
+        return (
+            "<ul>"
+            + "".join(
+                f'<li><a href="#event-{escape(e["event_id"])}">{human(ticker_list(e["tickers"]))}</a> · '
+                + human(e.get("state", e["verification_level"]))
+                + (f" · {human('、'.join(e['reasons']))}" if e.get("reasons") else "")
+                + f"<p>{escape(e['fact_summary'])}</p></li>"
+                for e in items
+            )
+            + "</ul>"
+            if items
+            else "<p>本批暂无记录</p>"
+        )
+
+    noise_rate = f"{kpis['noise_rate']:.1%}" if kpis["noise_rate"] is not None else "—"
     report = [
         HEAD,
-        f'<main id="{run.run_id}"><h1>LoneWolf · 事件阅读</h1><small>规则 {escape(run.rules_version)} · {run.run_id}</small><section><pre>{escape(run.brief)}</pre></section>',
-    ]
-    appendix = []
-    names = {
-        "major_order": "订单与中标",
-        "earnings_surprise": "业绩变化",
-        "price_hike": "产品涨价",
-        "capacity_ramp": "产能放量",
-        "other": "其他变化",
-    }
-    report.append(
-        "<nav>"
-        + " · ".join(
-            f'<a href="#event-{e.event_id}">{escape("、".join(json.loads(e.tickers_json)) or "待识别")} {names[e.category]}</a>'
-            for e in events
+        f'<main id="{escape(run.run_id)}"><header><span class="brand">LONEWOLF</span>'
+        f"<h1>批次投研简报</h1><small>{human(kpis['mode_label'])} · {escape(run.cutoff)} · 规则 {escape(run.rules_version)}</small></header>",
+        '<div class="metrics">',
+        metric(
+            "本批处理",
+            f"{kpis['inputs']} 篇",
+            f"过滤 {kpis['noise']} 篇 · 降噪 {noise_rate}",
+        ),
+        metric(
+            "精研事件",
+            f"{kpis['researched']} 条",
+            f"正向 {kpis['positive']} · 反向精研 {kpis['negative']} · 反向预警 {kpis['reverse_alerts']}",
+        ),
+        metric(
+            "当日模型估算费用",
+            fee("day_cost_cny") + " / " + fee("budget_cny"),
+            "本批 " + fee("run_cost_cny") + " · 剩余 " + fee("remaining_cny"),
+        ),
+        metric(
+            "采集与缺口", f"{kpis['pending']} 项待核", "星球 · " + kpis["zsxq_status"]
+        ),
+        '</div><h2>批次简报</h2><div class="brief">',
+        f'<article class="{"reverse" if brief["negatives"] else ""}"><h3>持仓与关注反证 <span class="count">{len(brief["negatives"])}</span></h3>{brief_list(brief["negatives"])}</article>',
+        f'<article class="picks"><h3>今日精选 {len(brief["picks"])} 只</h3>'
+        + (
+            ""
+            if brief["technical_ready"]
+            else "<p>仅列已核验正向事件，未做行情技术筛选。</p>"
         )
-        + "</nav>"
-    )
-    for e in events:
-        ident = "event-" + e.event_id
-        links, detail = evidence(json.loads(e.evidence_refs_json), ident)
-        appendix.append(detail)
-        ticker = "、".join(json.loads(e.tickers_json)) or "待识别"
-        report.append(
-            f'<article id="{ident}"><h2>{escape(ticker)} · {names[e.category]} · {e.status}</h2>'
-        )
-        report.append(
-            f"<small>{e.verification_level} · {e.signal_score} 分 · 署名来源 {e.source_count} · 原始事实 {e.independent_source_count}</small>"
-        )
-        if technical and e.event_id in technical["cards"]:
-            report.append("<pre>" + escape(technical["cards"][e.event_id]) + "</pre>")
-        if e.parent_event_id:
-            report.append(f"<p>关联原事件 {e.parent_event_id}</p>")
-        report.append(f"<blockquote>{escape(e.fact_summary)}</blockquote>{links}")
-        for f in json.loads(e.facts_json):
-            i = f["evidence_ref"]
-            report.append(
-                f'<p>事实摘录 · {f["level"]} <a href="#{ident}-{i}">{escape(f["quote"])}</a></p>'
+        + brief_list(brief["picks"])
+        + "</article>",
+        f'<article class="warn"><h3>技术规则拦截 <span class="count">{len(brief["blocked"])}</span></h3>{brief_list(brief["blocked"])}</article>',
+        f'<article class="warn"><h3>采集缺口与待核 <span class="count">{len(gaps)}</span></h3>'
+        + (
+            "".join(
+                f"<h4>{human(group['category'])}</h4>{content(group['items'])}"
+                for group in brief["gaps"]
             )
-        for label, value in [
-            ("弹性测算", e.elasticity),
-            ("推断假设", e.inferred_impact_and_assumptions),
-            ("反证", e.counterarguments_json),
-            ("证伪条件", e.falsification_conditions),
-            ("待核", e.pending_fields_json),
+            or "<p>已启用渠道无已知缺口</p>"
+        )
+        + "</article></div>",
+    ]
+    if technical and technical.get("background"):
+        background, _, raw_macro = technical["background"].partition(" · 宏观背景 ")
+        report.append(f"<p>{human(background)} · 宏观背景</p>")
+        if raw_macro and (macro := json.loads(raw_macro)):
+            report.append(
+                '<details class="panel"><summary>查看宏观指标</summary>'
+                + content(macro)
+                + "</details>"
+            )
+    appendix = []
+    report.append(f'<h2>事件精研 <span class="count">{len(events)} 条</span></h2>')
+    for e in projected:
+        ident = "event-" + escape(e["event_id"])
+        links, detail = evidence(e["evidence_refs"], ident)
+        appendix.append(detail)
+        reverse = e["event_direction"] == "NEGATIVE_UPDATE"
+        report.append(
+            f'<article id="{ident}" class="{"reverse" if reverse else ""}">'
+            f"<h3>{human(ticker_list(e['tickers']))} · {human(e['category'])} · {human(e['event_direction'])}</h3>"
+            f"<small>{human(e['verification_level'])} · {human(e['status'])} · {e['signal_score']} 分 · 独立信源 {e['independent_source_count']}</small>"
+        )
+        sources = " · ".join(key.replace("::", " / ") for key in e["source_keys"])
+        if sources:
+            report.append(f"<p><small>{escape(sources)}</small></p>")
+        if technical and e["event_id"] in technical["cards"]:
+            report.append(
+                "<details><summary>双组技术记录</summary><pre>"
+                + human(technical["cards"][e["event_id"]])
+                + "</pre></details>"
+            )
+        if e["parent_event_id"]:
+            report.append(
+                f"<details><summary>关联原事件</summary><code>{escape(e['parent_event_id'])}</code></details>"
+            )
+        report.append(f"<blockquote>{escape(e['fact_summary'])}</blockquote>")
+        if e["facts"]:
+            report.append("<details><summary>逐字事实摘录</summary><ul>")
+            for f in e["facts"]:
+                i = int(f["evidence_ref"])
+                report.append(
+                    f'<li>{human(f["level"])} <a href="#{ident}-{i}">{escape(f["quote"])}</a></li>'
+                )
+            report.append("</ul></details>")
+        for title, key in [("弹性测算", "elasticity"), ("推断假设", "assumptions")]:
+            if e[key]:
+                report.append(f"<h4>{title}</h4>{content(e[key])}")
+        report.append('<div class="comparison">')
+        for title, key in [
+            ("强制反证", "counterarguments"),
+            ("证伪条件", "falsification_conditions"),
         ]:
-            if value and value != "[]":
-                report.append(f"<p>{label} · {escape(value)}</p>")
-        report.append(controls(e.event_id) + "</article>")
-    report.append("<h2>全量帖子去向</h2>")
-    for d, t in session.exec(
-        select(Decision, Topic)
-        .join(Topic, Topic.id == Decision.topic_pk)
-        .where(Decision.run_id == run.run_id)
-    ):
-        ident = f"post-{t.id}"
-        links, detail = evidence(json.loads(d.refs_json), ident)
+            report.append(f"<div><h4>{title}</h4>{content(e[key])}</div>")
+        report.append("</div>")
+        if e["pending_fields"]:
+            report.append(
+                f'<div class="pending"><h4>待核项</h4>{content(e["pending_fields"])}</div>'
+            )
+        report.append(f"<p>{links}</p>" + controls(e["event_id"]) + "</article>")
+    report.append(
+        f'<details class="panel"><summary>全量帖子去向 · {len(routes)} 篇</summary>'
+    )
+    for i, d in enumerate(routes):
+        ident = f"post-{i}"
+        links, detail = evidence(d["refs"], ident)
         appendix.append(detail)
         report.append(
-            f'<section id="{ident}">{links}<p>{escape(d.reason)} · {escape(t.broker_org)} / {escape(t.analyst_team)}</p><small>{escape(d.scores_json)}</small></section>'
+            f'<section id="{ident}"><p>{human(d["reason"])} · {human(d["broker_org"])} / {human(d["analyst_team"])}</p>'
+            f"<small>{human(d['credibility_tag'])} · {human(d['source_channel'])}</small>{content(d['scores'])}<p>{links}</p></section>"
         )
+    report.append("</details>")
     report.append(
         "<h2>批次反馈</h2>"
         + controls("batch")
