@@ -4,36 +4,56 @@ import json
 import os
 import socket
 import sys
+from datetime import datetime, time
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 def forbidden(*args):
     raise PermissionError("offline")
 
 
+def shanghai_day(ms):
+    if ms % 1000:
+        return None
+    try:
+        local = datetime.fromtimestamp(ms // 1000, SHANGHAI)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return local.date() if local.time() == time.min else None
+
+
 def ingest(db, files, spec):
     """Load only local dumps. Keep ten years of bars out of Python and IPC."""
     day = spec["day"]
+    db.create_function(
+        "shanghai_day", shanghai_day, ["BIGINT"], "DATE", null_handling="special"
+    )
     db.execute(
         """create temp table incoming as
-        select left(thscode,6) ticker,
-          date '1970-01-01' + ((date_ms+28800000)//86400000)::int trade_date,
+        with dates as materialized (
+            select date_ms, shanghai_day(date_ms) trade_date
+            from (select distinct date_ms from read_parquet(?) where date_ms is not null)
+        )
+        select left(thscode,6) ticker, dates.trade_date,
           open_price::double as open, high_price::double as high,
           low_price::double as low, close_price::double as close,
           volume::bigint volume, turnover::double/10000 amount_wan,
           case when volume=0 then 'SUSPENDED'
             when low_price=high_price and thscode in (select unnest(?::varchar[]))
-                 and date_ms = epoch_ms(?::date)-28800000 then 'LIMIT_UP'
+                 and dates.trade_date = ?::date then 'LIMIT_UP'
             else 'NORMAL' end status,
           (regexp_full_match(thscode,'[0-9]{6}[.](SH|SZ|BJ)')
             and currency='CNY' and "interval"='1d' and adjusted='none'
-            and (date_ms+28800000)%86400000=0 and volume=trunc(volume)
+            and dates.trade_date is not null and volume=trunc(volume)
             and isfinite(volume) and volume>=0 and turnover>=0 and isfinite(turnover)
             and low_price>0 and low_price<=open_price and low_price<=close_price
             and high_price>=open_price and high_price>=close_price
             and isfinite(high_price)) as valid
-        from read_parquet(?)""",
-        [spec["limit_codes"], day, files[0]],
+        from read_parquet(?) p left join dates using(date_ms)""",
+        [files[0], spec["limit_codes"], day, files[0]],
     )
     if db.execute(
         """select exists(select 1 from incoming where valid is not true
@@ -62,14 +82,17 @@ def ingest(db, files, spec):
     )
     db.execute(
         """create temp table actions as
-        select left(thscode,6) ticker,
-          date '1970-01-01' + ((ex_date_ms+28800000)//86400000)::int ex_day,
+        with dates as materialized (
+            select ex_date_ms, shanghai_day(ex_date_ms) ex_day
+            from (select distinct ex_date_ms from read_parquet(?) where ex_date_ms is not null)
+        )
+        select left(thscode,6) ticker, dates.ex_day,
           dividend_per_share::double cash, per_share_bonus::double bonus,
           allotment_ratio::double rights, allotment_price::double price,
           (regexp_full_match(thscode,'[0-9]{6}[.](SH|SZ|BJ)') and currency='CNY'
-            and (ex_date_ms+28800000)%86400000=0) as valid
-        from read_parquet(?)""",
-        [files[1]],
+            and dates.ex_day is not null) as valid
+        from read_parquet(?) p left join dates using(ex_date_ms)""",
+        [files[1], files[1]],
     )
     if db.execute("""select exists(select 1 from actions where valid is not true or
              (cash>=0 and bonus>=0 and rights>=0 and price>=0 and

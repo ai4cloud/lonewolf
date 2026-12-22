@@ -5,9 +5,11 @@ import json
 import math
 import os
 import re
+import stat
 import time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import RLock
@@ -34,6 +36,13 @@ DOWN = "a-share/special-data/limit-down-pool"
 NOTICE = "news/notice/list"
 PUBLIC = {*DUMPS.values(), INDEX, STATS, UP, DOWN, NOTICE}
 SH = ZoneInfo("Asia/Shanghai")
+MAX_DUMP_BYTES = 2**31
+DOWNLOAD_ATTEMPTS = 5
+RESUMABLE_ERRORS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
 
 
 @contextmanager
@@ -47,7 +56,7 @@ def exclusive(root):
         os.close(fd)
 
 
-def get(url, params=None, *, key=None, dest=None):
+def get(url, params=None, *, key=None):
     """New client per hop. Never persist response text, redirects or cookies."""
     if key and url not in {BASE + name for name in PUBLIC}:
         raise Gap("行情认证目标无效")
@@ -57,24 +66,13 @@ def get(url, params=None, *, key=None, dest=None):
             httpx.Client(
                 trust_env=False,
                 follow_redirects=False,
-                timeout=httpx.Timeout(90 if dest else 20, connect=5),
+                timeout=httpx.Timeout(20, connect=5),
             ) as client,
             client.stream(
                 "GET", url, params=params, headers={"X-api-key": key} if key else {}
             ) as response,
         ):
             status = response.status_code
-            if dest is not None:
-                if status != 200:
-                    raise ValueError
-                with safe_path(dest).open("xb") as stream:
-                    for block in response.iter_bytes(65536):
-                        if stream.tell() == 0 and not block.startswith(b"PAR1"):
-                            raise ValueError
-                        if stream.tell() + len(block) > 2**31:
-                            raise ValueError
-                        stream.write(block)
-                return
             raw = bytearray()
             for block in response.iter_bytes(65536):
                 raw.extend(block)
@@ -86,6 +84,130 @@ def get(url, params=None, *, key=None, dest=None):
     except Exception:
         pass
     raise Gap("请求失败或响应无效")
+
+
+def dump_length(value):
+    if not re.fullmatch(r"[0-9]{1,10}", value or ""):
+        raise ValueError
+    size = int(value)
+    if not 0 < size <= MAX_DUMP_BYTES:
+        raise ValueError
+    return size
+
+
+def strong_etag(headers):
+    value = headers.get("ETag", "")
+    return value if re.fullmatch(r'"[\x21\x23-\x7e]*"', value) else None
+
+
+class DumpTransfer:
+    def __init__(self):
+        self.total = None
+        self.ranges = False
+        self.etag = None
+        self.restart_used = False
+
+    def receive(self, url, stream):
+        offset = stream.tell()
+        headers = {"Accept-Encoding": "identity"}
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
+            if self.etag:
+                headers["If-Range"] = self.etag
+        try:
+            with (
+                quiet_http(),
+                httpx.Client(
+                    timeout=httpx.Timeout(90, connect=5),
+                    follow_redirects=False,
+                    trust_env=False,
+                ) as client,
+                client.stream("GET", url, headers=headers) as response,
+            ):
+                if response.status_code == 403:
+                    return "expired"
+                self.write(response, stream, offset)
+                return "complete"
+        except RESUMABLE_ERRORS:
+            if self.total is None or stream.tell() >= self.total:
+                raise ValueError from None
+        # Use the actual unbuffered HTTP chunks, including a short last chunk
+        # received before a transport exception. Never append a full response.
+        if stream.tell() and not self.ranges:
+            if self.restart_used:
+                raise ValueError
+            self.restart_used = True
+            stream.seek(0)
+            stream.truncate()
+        return "interrupted"
+
+    def write(self, response, stream, offset):
+        headers = response.headers
+        if headers.get("Content-Encoding", "identity").lower() != "identity":
+            raise ValueError
+        length = dump_length(headers.get("Content-Length"))
+        etag = strong_etag(headers)
+        if offset:
+            if (
+                response.status_code != 206
+                or headers.get("Content-Range")
+                != f"bytes {offset}-{self.total - 1}/{self.total}"
+                or length != self.total - offset
+                or (self.etag is not None and etag != self.etag)
+            ):
+                raise ValueError
+        else:
+            if (
+                response.status_code != 200
+                or "Content-Range" in headers
+                or length < 4
+                or (self.total is not None and length != self.total)
+                or (self.etag is not None and etag != self.etag)
+            ):
+                raise ValueError
+            self.total = length
+            self.ranges = headers.get("Accept-Ranges", "").lower() == "bytes"
+        self.etag = self.etag or etag
+        for block in response.iter_bytes():
+            position = stream.tell()
+            if position + len(block) > self.total:
+                raise ValueError
+            if position < 4:
+                size = min(len(block), 4 - position)
+                if block[:size] != b"PAR1"[position : position + size]:
+                    raise ValueError
+            stream.write(block)
+        if stream.tell() != self.total:
+            raise ValueError
+
+
+@contextmanager
+def artifact(path):
+    fd = os.open(safe_path(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError
+        yield source
+
+
+def dump_fingerprint(path, dest=None):
+    """Verify the local bytes while copying them into the private staging directory."""
+    digest = sha256()
+    total = 0
+    with artifact(path) as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            if (not total and not block.startswith(b"PAR1")) or (
+                total + len(block) > MAX_DUMP_BYTES
+            ):
+                raise ValueError
+            total += len(block)
+            digest.update(block)
+            if dest is not None:
+                dest.write(block)
+    if not total:
+        raise ValueError
+    return {"size": total, "sha256": digest.hexdigest()}
 
 
 def midnight(day):
@@ -113,6 +235,7 @@ class Financial:
         self.policy = policy
         self.lock = RLock()
         self.rejected = False
+        self.dumps = {}
         self.primary = safe_path(config.root / "cache" / (day + ".primary-limit"))
         self.reserve = safe_path(config.root / "cache" / (day + ".backup-limit"))
         self.limited = limited or self.primary.exists()
@@ -156,23 +279,116 @@ class Financial:
                 raise Gap("同花顺限流")
             time.sleep(self.policy["backoff_seconds"] * 2**attempt)
 
-    def download(self, kind, dest, backup):
+    def signed_url(self, kind, backup):
         meta = self.request(DUMPS[kind], backup=backup)
-        url = meta["presigned_url"]
-        parts = urlsplit(url)
         allowed = self.config.download_host or "fuyao.aicubes.cn"
-        if (
-            parts.scheme != "https"
-            or parts.netloc != allowed
-            or not parts.query
-            or parts.fragment
-            or not url.startswith("https://" + allowed + "/")
-            or "\\" in url
-            or any(ord(c) < 33 or ord(c) > 126 for c in url)
-            or any(k in url for k in self.config.secrets)
-        ):
-            raise Gap("预签名下载地址未通过主机校验")
-        get(url, dest=dest)
+        try:
+            url = meta["presigned_url"]
+            parts = urlsplit(url)
+            if (
+                parts.scheme == "https"
+                and parts.netloc == allowed
+                and parts.query
+                and not parts.fragment
+                and url.startswith("https://" + allowed + "/")
+                and "\\" not in url
+                and all(33 <= ord(c) <= 126 for c in url)
+                and not any(k in url for k in self.config.secrets)
+            ):
+                return url
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
+        raise Gap("预签名下载地址未通过主机校验")
+
+    def cache_paths(self, kind):
+        day = date.fromisoformat(self.day).isoformat()
+        if kind not in DUMPS:
+            raise ValueError
+        cache = self.config.root / "cache"
+        name = f"{day}.{kind}"
+        return safe_path(cache / f"{name}.parquet"), safe_path(cache / f"{name}.json")
+
+    def restore_dump(self, kind, dest):
+        try:
+            cached, manifest = self.cache_paths(kind)
+            with artifact(manifest) as meta:
+                payload = meta.read(513)
+                if len(payload) > 512:
+                    return False
+                expected = json.loads(payload)
+            with dest.open("xb") as output:
+                actual = dump_fingerprint(cached, output)
+            if expected == {"day": self.day, "kind": kind, **actual}:
+                return True
+        except (ValueError, OSError):
+            pass
+        dest.unlink(missing_ok=True)
+        return False
+
+    def remember_dumps(self):
+        for kind, (dest, hit) in self.dumps.items():
+            if hit:
+                continue
+            try:
+                cached, manifest = self.cache_paths(kind)
+                cached.parent.mkdir(mode=0o700, exist_ok=True)
+                actual = dump_fingerprint(dest)
+                staged_meta = dest.with_suffix(".json")
+                with staged_meta.open("x") as output:
+                    json.dump({"day": self.day, "kind": kind, **actual}, output)
+                dest.replace(cached)
+                staged_meta.replace(manifest)
+            except (ValueError, OSError):
+                # The market has already been published. An interrupted pair
+                # is a cache miss because its fingerprint will not match.
+                continue
+
+    def forget_cached_dumps(self):
+        for kind, (_, hit) in self.dumps.items():
+            if hit:
+                try:
+                    _, manifest = self.cache_paths(kind)
+                    manifest.unlink(missing_ok=True)
+                except (ValueError, OSError):
+                    continue
+
+    def download(self, kind, dest, backup):
+        dest = safe_path(dest)
+        if self.restore_dump(kind, dest):
+            self.dumps[kind] = (dest, True)
+            return
+        url = self.signed_url(kind, backup)
+        transfer = DumpTransfer()
+        refreshed = False
+        with dest.open("xb") as stream:
+            for attempt in range(DOWNLOAD_ATTEMPTS):
+                try:
+                    result = transfer.receive(url, stream)
+                except Exception:
+                    # Transport errors can include the full signed URL.
+                    break
+                if result == "complete":
+                    self.dumps[kind] = (dest, False)
+                    return
+                if attempt == DOWNLOAD_ATTEMPTS - 1:
+                    break
+                if result == "expired":
+                    if refreshed:
+                        break
+                    refreshed = True
+                time.sleep(self.policy["backoff_seconds"] * 2**attempt)
+                if result == "expired":
+                    replacement = self.signed_url(kind, backup)
+                    # A refreshed signature without a strong validator must
+                    # still point at the same object path.
+                    if (
+                        stream.tell()
+                        and not transfer.etag
+                        and urlsplit(replacement).path != urlsplit(url).path
+                    ):
+                        break
+                    url = replacement
+        raise Gap("行情文件下载失败或响应无效")
 
     def prices(self, day, backup):
         # Start over with the reserve only after a primary daily limit.
@@ -220,7 +436,8 @@ class Financial:
             raise Gap("温度计交易日不符")
         up, codes = self.pool(UP, day, backup)
         down, _ = self.pool(DOWN, day, backup)
-        if stats.get("limit_up_stock_count") != up:
+        official_up = stats.get("limit_up_stock_count")
+        if type(official_up) is not int or not 0 <= official_up <= up:
             raise Gap("温度计涨停家数不符")
         return dict(
             validate=True,
@@ -230,7 +447,7 @@ class Financial:
             index_daily=indices,
             breadth=dict(
                 seal_rate=stats.get("seal_rate"),
-                limit_up=stats["limit_up_stock_count"],
+                limit_up=official_up,
                 limit_down=down,
             ),
         )
@@ -249,7 +466,9 @@ class Financial:
             if (
                 type(total) is not int
                 or total < 0
+                or type(meta["total"]) is not int
                 or meta["total"] != total
+                or type(meta["page"]) is not int
                 or meta["page"] != page
                 or payload.get("trade_date", day) != day
                 or len(payload["item"]) != min(200, total - len(codes))

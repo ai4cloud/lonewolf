@@ -7,6 +7,7 @@ from decimal import Decimal
 
 from sqlmodel import select
 
+from backend.adapters.eastmoney import CACHE_VERSION, RiskPages
 from backend.adapters.market import (
     Gap,
     fetch,
@@ -76,6 +77,9 @@ def start(pool, session, ports, day, config):
     cache = session.get(SourceDay, day) or SourceDay(day=day)
     session.add(cache)
     prices = pool.submit(fetch, ports, day, config["market"], cache.daily_limited)
+    if isinstance(ports.risk_page, RiskPages) and cache.risks:
+        if json.loads(cache.risks).get(CACHE_VERSION) != ports.risk_page.cache_version:
+            cache.risks = None
     risks = None if cache.risks else pool.submit(risk_batch, ports, day, config)
     return cache, prices, risks
 
@@ -89,11 +93,21 @@ def finish(data, session, run, events, config, gaps, jobs, financial=None, ports
     if risks:
         rows = risks.result()
         if rows:
+            if isinstance(ports.risk_page, RiskPages):
+                rows[CACHE_VERSION] = ports.risk_page.cache_version
             cache.risks = dump(rows)
         if financial and ports:
-            for ticker, name in ports.risk_page.stock_names.items():
-                if session.get(StockName, (ticker, run.run_date)) is None:
-                    session.add(StockName(ticker=ticker, day=run.run_date, name=name))
+            names = ports.risk_page.stock_names
+            if names:
+                existing = set(
+                    session.exec(
+                        select(StockName.ticker).where(StockName.day == run.run_date)
+                    )
+                )
+                session.add_all(
+                    StockName(ticker=ticker, day=run.run_date, name=names[ticker])
+                    for ticker in names.keys() - existing
+                )
     try:
         raw, cache.daily_limited, source = prices.result()
         if financial and financial.rejected:
@@ -101,12 +115,18 @@ def finish(data, session, run, events, config, gaps, jobs, financial=None, ports
             raise Gap("拒绝 2004")
         if raw is None:
             raise Gap(source)
+        stage = raw.get("stage")
         try:
-            stage = raw.get("stage")
             if stage is not None:
                 prepare_dump(data, raw, run.run_date, config)
             package = normalize(raw, run.run_date, config)
+        except Gap:
+            if financial:
+                financial.forget_cached_dumps()
+            raise
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            if financial:
+                financial.forget_cached_dumps()
             raise Gap("marketdb validate 字段异常") from None
         tickers = set(session.exec(select(Observation.ticker)))
         for event in events:
@@ -119,6 +139,8 @@ def finish(data, session, run, events, config, gaps, jobs, financial=None, ports
             for e in events
             if e.status == "RESEARCHED"
         ):
+            if financial:
+                financial.forget_cached_dumps()
             raise Gap("候选标的覆盖不足")
         with publish(data, package, sorted(tickers), prepared=stage) as market:
             result = compare(
@@ -133,6 +155,8 @@ def finish(data, session, run, events, config, gaps, jobs, financial=None, ports
             )
             settle(session, market, run.run_date, recorded_on=run.cutoff[:10])
             session.flush()
+        if financial:
+            financial.remember_dumps()
         return result
     except Gap as error:
         reason = f"{error}，仅事件摘要，暂停技术精选和结算"

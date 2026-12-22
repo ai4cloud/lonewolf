@@ -13,7 +13,7 @@ from backend.store import Decision, Filing, StockName, Topic
 CODE = re.compile(r"[0-9]{6}")
 CHINESE = r"[\u3400-\u9fff]"
 SYMBOLS = r"\u3400-\u9fffA-Za-z0-9Ａ-Ｚ·"
-NAME = rf"(?=[{SYMBOLS}* ]*{CHINESE})[\*{SYMBOLS} ]{{2,20}}"
+NAME = rf"(?=[{SYMBOLS}* ]*{CHINESE})[\*{SYMBOLS} ]{{2,20}}(?:-(?:U|W|UW))?"
 MENTION_NAME = rf"(?:\*?ST[ 　]*)?(?=[{SYMBOLS}]*{CHINESE})[{SYMBOLS}]{{2,13}}"
 MENTION = re.compile(
     rf"(?:^|[\s：:，,；;。！、【「])(?P<name>{MENTION_NAME})[ \t]*[（(](?P<code>[0-9]{{6}})[）)]",
@@ -22,7 +22,9 @@ MENTION = re.compile(
 
 
 def valid_name(value):
-    return isinstance(value, str) and bool(re.fullmatch(NAME, value))
+    return (
+        isinstance(value, str) and len(value) <= 20 and bool(re.fullmatch(NAME, value))
+    )
 
 
 def resolve(s, codes, run=None):

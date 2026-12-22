@@ -72,6 +72,8 @@ class Risk(Strict):
 
 
 def risk_batch(ports, day, config):
+    from backend.adapters.eastmoney import MAX_REQUESTS, RiskPages
+
     cfg = config["market"]
     end = (
         date.fromisoformat(day)
@@ -81,8 +83,9 @@ def risk_batch(ports, day, config):
     pages = cfg["risk_pages"]
     if not 3 <= pages <= 5:
         raise ValueError("风险页数")
+    limit = MAX_REQUESTS if isinstance(ports.risk_page, RiskPages) else 5
     try:
-        for i in range(1, 6):
+        for i in range(1, limit + 1):
             if i > pages and getattr(ports.risk_page, "more", False) is not True:
                 break
             if i > 1:
@@ -116,7 +119,7 @@ def risk_batch(ports, day, config):
                     result[ticker] = None
     except Exception:
         return {}
-    return result
+    return {} if getattr(ports.risk_page, "more", False) is True else result
 
 
 def reject(risk, bars, status, config):
