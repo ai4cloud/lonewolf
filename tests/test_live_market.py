@@ -7,7 +7,10 @@ import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from decimal import Decimal
+from hashlib import sha256
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import duckdb
 import httpx
@@ -492,7 +495,10 @@ def test_b204_download_hosts(data, api, cli, caplog, url):
     assert_clean(data, caplog)
 
 
-@pytest.mark.parametrize("fault", ["old", "validate", "missing", "breadth", "parquet"])
+@pytest.mark.parametrize(
+    "fault",
+    ["old", "validate", "missing", "missing-date", "index", "breadth", "parquet"],
+)
 def test_b205_preserve_recover(data, api, cli, fault):
     config(data, combined=True)
     api.day = api.stats["trade_date"] = "2026-12-17"
@@ -508,6 +514,11 @@ def test_b205_preserve_recover(data, api, cli, fault):
         api.replies[DELTA] = [envelope(dict(validate=False))]
     elif fault == "missing":
         api.delta = dump(data, n=10, ticker="000002.SZ")
+    elif fault == "missing-date":
+        days = historical_days(DAY, count=10)
+        api.delta = historical_dump(data, [*days[:3], *days[4:]])
+    elif fault == "index":
+        api.replies[INDEX] = [historical_index(historical_days("2026-12-17"))]
     elif fault == "breadth":
         del api.stats["seal_rate"]
     else:
@@ -523,7 +534,10 @@ def test_b205_preserve_recover(data, api, cli, fault):
         len(rows(Observation)) == 2
         and rows(Event)[-1].parent_event_id == rows(Event)[0].event_id
     )
-    assert Counter(r.url.path for r in calls(api))[DELTA] == 2
+    requests = Counter(r.url.path for r in calls(api))
+    # A corrected thermometer response can use the same checked daily dump.
+    assert requests[DELTA] == (1 if fault in ("index", "breadth") else 2)
+    assert requests[ACTIONS] == 2  # One per Shanghai day despite the retries.
     assert len(calls(api, "open.bigmodel.cn")) == 3
     assert len([u for u in rows(Usage) if u.stage == "deep"]) == 1
 
@@ -715,7 +729,13 @@ def test_b203_backup_denial(data, api, cli):
         httpx.Response(200, json={"code": 2004}),
     ]
     cli("run", "--live-market")
-    assert [r.headers["X-api-key"] for r in calls(api)] == [MAIN, MAIN, BACKUP, BACKUP]
+    # The backup reuses the completed daily dump and still honors the denial.
+    assert [(r.url.path, r.headers["X-api-key"]) for r in calls(api)] == [
+        (DAILY, MAIN),
+        (ACTIONS, MAIN),
+        (ACTIONS, BACKUP),
+    ]
+    assert len(calls(api, HOST)) == 1
     assert rows(SourceDay)[0].daily_limited and "拒绝 2004" in rows(Run)[0].brief
     assert not data.path("market.duckdb").exists()
 
@@ -1308,6 +1328,218 @@ def historical_index(days):
     )
 
 
+def action_dump(data, ticker, day, records):
+    values = ",".join(f"({','.join(row)})" for row in records)
+    return parquet(
+        data,
+        f"""select '{ticker}' thscode, 'CNY' currency, {midnight(day)}::bigint ex_date_ms,
+        cash::double dividend_per_share, bonus::double per_share_bonus,
+        rights::double allotment_ratio, price::double allotment_price
+        from (values {values}) t(cash,bonus,rights,price)""",
+    )
+
+
+@pytest.mark.parametrize(
+    ("ticker", "day", "records", "share_multiplier", "price_numerator"),
+    [
+        ("000887.SZ", "2007-03-30", [("0", "-0.67335", "0", "0")], "0.32665", "100"),
+        ("600381.SH", "2014-06-27", [("0", "-0.87581", "0", "0")], "0.12419", "100"),
+        ("000601.SZ", "1997-11-03", [("0", ".4", "0", "0")] * 2, "1.4", "100"),
+        (
+            "000812.SZ",
+            "1998-09-22",
+            [(".2", "0", "0", "0"), ("0", ".1", "0", "0")],
+            "1.1",
+            "99.8",
+        ),
+        (
+            "603883.SH",
+            "2024-06-27",
+            [(".16", "0", "0", "0"), (".5", ".3", "0", "0")],
+            "1.3",
+            "99.34",
+        ),
+        (
+            "000001.SZ",
+            DAY,
+            [
+                (".1", ".2", ".1", "10"),
+                (".2", "0", ".2", "20"),
+                (".1", ".2", ".1", "10"),
+            ],
+            "1.5",
+            "104.7",
+        ),
+    ],
+)
+def test_same_day_company_actions(
+    data, api, cli, ticker, day, records, share_multiplier, price_numerator
+):
+    api.day = api.stats["trade_date"] = day
+    api.daily = dump(data, day, ticker=ticker)
+    api.factors = action_dump(data, ticker, day, records)
+    cli("run", "--live-market")
+    run = rows(Run)[-1]
+    assert json.loads(run.coverage_json)["market_ready"], run.gaps_json
+    market = read_market(data, [ticker[:6]])
+    expected = Decimal(price_numerator) / Decimal(share_multiplier)
+    assert market["v_daily"][-2]["factor"] == 1.0
+    assert market["v_daily"][-1]["factor"] == pytest.approx(
+        float(100 / expected), rel=1e-13
+    )
+    assert market["v_daily_qfq"][-2]["close"] == pytest.approx(
+        float(expected), rel=1e-13
+    )
+    assert market["v_daily_qfq"][-1]["close"] == 100.0
+
+
+@pytest.mark.parametrize("fault", ["next-download", "stats", "publish"])
+def test_completed_dumps_survive_downstream_failure(data, api, cli, monkeypatch, fault):
+    manifest = data.path(f"cache/{DAY}.daily-k.json")
+    signed_url = Financial.signed_url
+
+    def check_early_cache(self, kind, backup):
+        if kind == "adjustment-factors":
+            cached = manifest.with_suffix(".parquet")
+            assert cached.read_bytes() == api.daily
+            assert json.loads(manifest.read_text()) == {
+                "day": DAY,
+                "kind": "daily-k",
+                "size": len(api.daily),
+                "sha256": sha256(api.daily).hexdigest(),
+            }
+        return signed_url(self, kind, backup)
+
+    monkeypatch.setattr(Financial, "signed_url", check_early_cache)
+    if fault == "next-download":
+        api.replies[ACTIONS] = [httpx.Response(500)]
+    elif fault == "stats":
+        api.replies[STATS] = [httpx.Response(500)]
+    else:
+        with monkeypatch.context() as m:
+            m.setattr(
+                "backend.pipeline.batch.publish", Mock(side_effect=Gap("合成发布失败"))
+            )
+            cli("run", "--live-market")
+    if fault != "publish":
+        cli("run", "--live-market")
+    assert manifest.is_file()
+    assert data.path(f"cache/{DAY}.adjustment-factors.json").is_file() is (
+        fault != "next-download"
+    )
+    assert not data.path("market.duckdb").exists()
+    cli("run", "--live-market", "--version", "2")
+    assert json.loads(rows(Run)[-1].coverage_json)["market_ready"]
+    requests = Counter(r.url.path for r in api.requests)
+    assert requests[DAILY] == requests["/daily"] == requests["/factors"] == 1
+    assert requests[ACTIONS] == (2 if fault == "next-download" else 1)
+
+
+@pytest.mark.parametrize(
+    ("records", "reason"),
+    [
+        ([("0", "-1", "0", "0"), ("0", ".5", "0", "0")], "actions_invalid"),
+        ([("0", "-1.1", "0", "0"), ("0", ".5", "0", "0")], "actions_invalid"),
+        ([("-1", "0", "0", "0"), ("2", "0", "0", "0")], "actions_invalid"),
+        ([("0", "0", "-.1", "0"), ("0", "0", ".2", "0")], "actions_invalid"),
+        ([("0", "0", "0", "-1")], "actions_invalid"),
+        ([("0", "null", "0", "0"), ("0", ".5", "0", "0")], "actions_invalid"),
+        ([("0", "'nan'", "0", "0")], "actions_invalid"),
+        ([("'inf'", "0", "0", "0")], "actions_invalid"),
+        ([("0", "0", "0", "'-inf'")], "actions_invalid"),
+        ([("0", "-.5", "0", "0"), ("0", "-.5", "0", "1")], "factors_invalid"),
+        ([("0", "-.6", "0", "0"), ("0", "-.6", "0", "1")], "factors_invalid"),
+        ([("50", "0", "0", "0"), ("50", "0", "0", "1")], "factors_invalid"),
+        ([("60", "0", "0", "0"), ("50", "0", "0", "0")], "factors_invalid"),
+        ([("0", "0", "1e200", "1e200")], "factors_invalid"),
+        ([("0", "0", "1e308", "0"), ("0", "0", "1e308", "1")], "factors_invalid"),
+        ([("0", "1e308", "0", "0")], "factors_invalid"),
+    ],
+)
+def test_bad_company_actions_preserve_market_and_daily_dump(
+    data, api, cli, records, reason
+):
+    api.day = api.stats["trade_date"] = "2026-12-17"
+    api.daily = dump(data, api.day)
+    cli("run", "--live-market")
+    prior = data.path("market.duckdb").read_bytes()
+    api.day = api.stats["trade_date"] = DAY
+    good_actions = api.factors
+    api.factors = action_dump(data, "000001.SZ", DAY, records)
+    cli("run", "--live-market")
+    assert reason in rows(Run)[-1].gaps_json
+    assert data.path("market.duckdb").read_bytes() == prior
+    assert data.path(f"cache/{DAY}.daily-k-10d.json").is_file()
+    assert not data.path(f"cache/{DAY}.adjustment-factors.json").exists()
+    api.factors = good_actions
+    cli("run", "--live-market", "--version", "2")
+    assert json.loads(rows(Run)[-1].coverage_json)["market_ready"]
+    requests = Counter(r.url.path for r in api.requests)
+    assert requests[DELTA] == requests["/delta"] == 1
+    assert requests[ACTIONS] == requests["/factors"] == 3
+
+
+@pytest.mark.parametrize(
+    ("affected", "reason"),
+    [("daily", "incoming_invalid"), ("factors", "actions_invalid")],
+)
+def test_bad_parquet_refetches_only_affected_dump(
+    data, api, cli, caplog, affected, reason
+):
+    prior = getattr(api, affected)
+    setattr(api, affected, b"PAR1" + SIGN.encode() + b"PAR1")
+    cli("run", "--live-market")
+    assert reason in rows(Run)[-1].gaps_json
+    assert not data.path("market.duckdb").exists()
+    setattr(api, affected, prior)
+    cli("run", "--live-market", "--version", "2")
+    assert json.loads(rows(Run)[-1].coverage_json)["market_ready"]
+    requests = Counter(r.url.path for r in api.requests)
+    assert requests[DAILY] == requests["/daily"] == (2 if affected == "daily" else 1)
+    assert (
+        requests[ACTIONS] == requests["/factors"] == (2 if affected == "factors" else 1)
+    )
+    assert_clean(data, caplog)
+
+
+def test_unknown_duckdb_error_keeps_dumps_and_redacts_details(
+    data, api, cli, monkeypatch, caplog
+):
+    interpreter = data.path("synthetic-interpreter")
+    detail = f"{SIGN} {MAIN} https://{HOST}/?Signature={SIGN} SELECT 000001 {data.root}"
+    interpreter.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' '{detail}' >&2\nprintf '%s\\n' 'actions_invalid {detail}'\nexit 2\n"
+    )
+    interpreter.chmod(0o700)
+    with monkeypatch.context() as m:
+        m.setenv("LONEWOLF_DUCKDB_PYTHON", str(interpreter))
+        cli("run", "--live-market")
+    report = rows(Run)[-1].gaps_json
+    assert "DuckDB 离线读写失败" in report
+    for value in (
+        SIGN,
+        MAIN,
+        HOST,
+        "SELECT",
+        "000001",
+        str(data.root),
+        "actions_invalid",
+    ):
+        assert value not in report
+    assert not data.path("market.duckdb").exists()
+    cli("run", "--live-market", "--version", "2")
+    assert json.loads(rows(Run)[-1].coverage_json)["market_ready"]
+    requests = Counter(r.url.path for r in api.requests)
+    assert (
+        requests[DAILY]
+        == requests["/daily"]
+        == requests[ACTIONS]
+        == requests["/factors"]
+        == 1
+    )
+    assert_clean(data, caplog)
+
+
 @pytest.mark.parametrize(
     "fault", [None, "summer_action", "winter_action", "summer_bar", "volume"]
 )
@@ -1359,7 +1591,8 @@ def test_field_historical_parquet_full_and_incremental(data, api, cli, fault):
     assert Counter(r.url.path for r in calls(api))[DELTA] == 1
     if fault:
         assert published.read_bytes() == before
-        assert "DuckDB 离线读写失败" in rows(Run)[-1].brief
+        reason = "actions_invalid" if fault.endswith("_action") else "incoming_invalid"
+        assert reason in rows(Run)[-1].brief
     else:
         delta = read_market(data)["v_daily_qfq"]
         assert (

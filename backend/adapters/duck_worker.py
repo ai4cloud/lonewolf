@@ -1,6 +1,7 @@
 """Isolated DuckDB interpreter. Fixed SQL, no extension downloads or arbitrary file scans."""
 
 import json
+import math
 import os
 import socket
 import sys
@@ -11,12 +12,16 @@ from zoneinfo import ZoneInfo
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
+class InvalidDump(Exception):
+    pass
+
+
 def forbidden(*args):
     raise PermissionError("offline")
 
 
 def shanghai_day(ms):
-    if ms % 1000:
+    if ms is None or ms % 1000:
         return None
     try:
         local = datetime.fromtimestamp(ms // 1000, SHANGHAI)
@@ -25,13 +30,29 @@ def shanghai_day(ms):
     return local.date() if local.time() == time.min else None
 
 
+def load_parquet(db, reason, sql, params):
+    from duckdb import (
+        BinderException,
+        ConversionException,
+        InvalidInputException,
+        IOException,
+    )
+
+    try:
+        db.execute(sql, params)
+    except (BinderException, ConversionException, InvalidInputException, IOException):
+        raise InvalidDump(reason) from None
+
+
 def ingest(db, files, spec):
     """Load only local dumps. Keep ten years of bars out of Python and IPC."""
     day = spec["day"]
     db.create_function(
         "shanghai_day", shanghai_day, ["BIGINT"], "DATE", null_handling="special"
     )
-    db.execute(
+    load_parquet(
+        db,
+        "incoming_invalid",
         """create temp table incoming as
         with dates as materialized (
             select date_ms, shanghai_day(date_ms) trade_date
@@ -61,11 +82,11 @@ def ingest(db, files, spec):
            group by ticker,trade_date having count(*)>1)""",
         [day],
     ).fetchone()[0]:
-        raise ValueError
+        raise InvalidDump("incoming_invalid")
     if spec["delta"]:
         if not db.execute("""select min(trade_date) <= (select max(trade_date) from wb_raw_daily)
                 from incoming""").fetchone()[0]:
-            raise ValueError
+            raise InvalidDump("incoming_invalid")
         # Refresh overlapping days, retaining status known only to earlier pools.
         db.execute(
             """update incoming i set status='LIMIT_UP' from wb_raw_daily b
@@ -80,8 +101,18 @@ def ingest(db, files, spec):
         """delete from incoming where trade_date<=?::date - to_years(?::int)""",
         [day, spec["years"]],
     )
-    db.execute(
-        """create temp table actions as
+    amounts = db.execute("""select trade_date,sum(amount_wan)/100000
+        from incoming group by trade_date order by trade_date desc limit 20""").fetchall()
+    if (
+        len(amounts) != 20
+        or amounts[0][0].isoformat() != day
+        or any(not math.isfinite(amount) for _, amount in amounts)
+    ):
+        raise InvalidDump("incoming_invalid")
+    load_parquet(
+        db,
+        "actions_invalid",
+        """create temp table raw_actions as
         with dates as materialized (
             select ex_date_ms, shanghai_day(ex_date_ms) ex_day
             from (select distinct ex_date_ms from read_parquet(?) where ex_date_ms is not null)
@@ -94,37 +125,54 @@ def ingest(db, files, spec):
         from read_parquet(?) p left join dates using(ex_date_ms)""",
         [files[1], files[1]],
     )
-    if db.execute("""select exists(select 1 from actions where valid is not true or
-             (cash>=0 and bonus>=0 and rights>=0 and price>=0 and
-             isfinite(cash+bonus+rights+price)) is not true)
-             or exists(select 1 from actions group by ticker,ex_day having count(*)>1)""").fetchone()[
-        0
-    ]:
-        raise ValueError
-    # For each ex-date P_ex=(P_prev-cash+rights*price)/(1+bonus+rights).
+    if db.execute("""select exists(select 1 from raw_actions where valid is not true or
+             (cash>=0 and bonus>-1 and rights>=0 and price>=0 and
+             isfinite(cash) and isfinite(bonus) and isfinite(rights)
+             and isfinite(price)) is not true)""").fetchone()[0]:
+        raise InvalidDump("actions_invalid")
+    db.execute("""create temp table actions as
+        select ticker, ex_day, sum(cash) cash, sum(bonus) bonus,
+            sum(rights) rights, sum(rights*price) rights_proceeds
+        from (select distinct ticker, ex_day, cash, bonus, rights, price from raw_actions)
+        group by ticker, ex_day""")
+    if db.execute("""select exists(select 1 from actions where not (
+        isfinite(cash) and isfinite(bonus) and isfinite(rights)
+        and isfinite(rights_proceeds) and isfinite(1+bonus+rights)
+        and 1+bonus+rights>0))""").fetchone()[0]:
+        raise InvalidDump("factors_invalid")
+    # For each ex-date P_ex=(P_prev-cash+rights_proceeds)/(1+bonus+rights).
     # Rebuild even on incremental refreshes. No future events or suspended quotes.
     db.execute(
-        """create temp table factors as
-        select a.ticker,ex_day, product(close*(1+bonus+rights)/(close-cash+rights*price))
-            over(partition by a.ticker order by ex_day) factor
+        """create temp table action_factors as
+        select a.ticker, ex_day, close-cash+rights_proceeds reference,
+            close*(1+bonus+rights)/reference factor
         from actions a asof join (select ticker,trade_date,close from incoming where volume>0) b
           on a.ticker=b.ticker and a.ex_day>b.trade_date
         where ex_day<=?::date""",
         [day],
     )
+    if db.execute("""select exists(select 1 from action_factors where not (
+        isfinite(reference) and reference>0 and isfinite(factor) and factor>0))""").fetchone()[
+        0
+    ]:
+        raise InvalidDump("factors_invalid")
+    db.execute("""create temp table factors as
+        select ticker, ex_day, product(factor) over(partition by ticker order by ex_day) factor
+        from action_factors""")
+    if db.execute("""select exists(select 1 from factors
+        where not isfinite(factor) or factor<=0)""").fetchone()[0]:
+        raise InvalidDump("factors_invalid")
     db.execute("""create or replace table wb_raw_daily as
         select b.* exclude(valid),coalesce(f.factor,1.0) factor
         from incoming b asof left join factors f
         on b.ticker=f.ticker and b.trade_date>=f.ex_day""")
     if db.execute("""select count(*) from wb_raw_daily
         where not isfinite(factor) or factor<=0""").fetchone()[0]:
-        raise ValueError
+        raise InvalidDump("factors_invalid")
     db.execute(
         "create or replace table wb_live as select max(trade_date) as latest from wb_raw_daily"
     )
     latest = db.execute("select latest from wb_live").fetchone()[0]
-    amounts = db.execute("""select trade_date,sum(amount_wan)/100000
-         from wb_raw_daily group by trade_date order by trade_date desc limit 20""").fetchall()
     cur = db.execute("select * from wb_raw_daily where trade_date=?::date", [day])
     names = [col[0] for col in cur.description]
     return dict(
@@ -213,7 +261,7 @@ def read(db, tickers):
     return result
 
 
-if __name__ == "__main__":
+def main():
     socket.socket.connect = socket.socket.connect_ex = socket.socket.sendto = (
         socket.getaddrinfo
     ) = forbidden
@@ -255,7 +303,11 @@ if __name__ == "__main__":
         if files:
             db.execute("SET allowed_paths = ?", [files])
             db.execute("SET enable_external_access = false")
-            output = ingest(db, files, payload["ingest"])
+            try:
+                output = ingest(db, files, payload["ingest"])
+            except InvalidDump as error:
+                print(error)
+                sys.exit(2)
         elif "write" in payload:
             write(db, payload["write"], payload.get("prepared", False))
             sys.exit(0)
@@ -264,3 +316,10 @@ if __name__ == "__main__":
         else:
             output = read(db, payload["tickers"])
         print(json.dumps(output, default=str, allow_nan=False))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        sys.exit(1)
