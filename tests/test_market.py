@@ -190,7 +190,7 @@ def test_m1b03_batch_and_thresholds():
     assert len(rows(Event)) == 8 and {o.ticker for o in rows(Observation)} == {"000001"}
     assert all(
         x in run.html
-        for x in ["ST", "*ST", "停牌", "30日解禁超限", "均额不足", "UNKNOWN_PENDING"]
+        for x in ["ST", "*ST", "停牌", "30日解禁超限", "均额不足", "排雷资料待核"]
     )
 
 
@@ -280,10 +280,10 @@ def test_m1b09_freeze_and_rank(data):
     assert DAY + " 000007" in run.brief and all(
         x in run.html
         for x in [
-            "MA888_APPROACHING",
+            "上方逼近",
             "结构止损",
             "常规止损",
-            "DEFENSE",
+            "防守",
             "-500",
             DISCLAIMER,
         ]
@@ -303,7 +303,7 @@ def test_m1b09_zero_and_risk_before_bounce():
     )
     run = close(ports)
     assert "今日精选 0 只" in run.brief and "排雷" in run.brief
-    assert "UNKNOWN_PENDING" in run.html and "*ST" in run.html and not rows(Observation)
+    assert "排雷资料待核" in run.html and "*ST" in run.html and not rows(Observation)
 
 
 def test_m1b03_amount_missing():
@@ -330,4 +330,4 @@ def test_m1b07_ab_bypass_live():
     run = close(inputs(raw))
     picked = {(x.arm, x.ticker) for x in rows(Observation) if x.pool == "PICK"}
     assert picked == {("A", "000001"), ("B", "000002")}
-    assert "MA888_INSTANT_BOUNCE" in run.html and "REJECT_BELOW_MA888" in run.brief
+    assert "点刹" in run.html and "REJECT_BELOW_MA888" in run.brief

@@ -63,4 +63,7 @@ export type Run = {
   session_type: string;
   report_version: number;
   rules_version: string;
+  mode_label?: string;
+  market_as_of?: string | null;
+  market_enabled?: boolean | null;
 };

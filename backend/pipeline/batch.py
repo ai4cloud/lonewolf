@@ -18,7 +18,16 @@ from backend.adapters.market import (
 )
 from backend.ledger import settle
 from backend.pipeline.technical import features, rank
-from backend.store import Event, Observation, Run, Snapshot, SourceDay, dump, uid
+from backend.store import (
+    Event,
+    Observation,
+    Run,
+    Snapshot,
+    SourceDay,
+    StockName,
+    dump,
+    uid,
+)
 
 
 def recover(session, run, events):
@@ -71,7 +80,7 @@ def start(pool, session, ports, day, config):
     return cache, prices, risks
 
 
-def finish(data, session, run, events, config, gaps, jobs, financial=None):
+def finish(data, session, run, events, config, gaps, jobs, financial=None, ports=None):
     if jobs is None:
         return dict(
             reason="盘前增量仅更新事件，未假设开盘成交", cards={}, picks=[], blocked=[]
@@ -81,6 +90,10 @@ def finish(data, session, run, events, config, gaps, jobs, financial=None):
         rows = risks.result()
         if rows:
             cache.risks = dump(rows)
+        if financial and ports:
+            for ticker, name in ports.risk_page.stock_names.items():
+                if session.get(StockName, (ticker, run.run_date)) is None:
+                    session.add(StockName(ticker=ticker, day=run.run_date, name=name))
     try:
         raw, cache.daily_limited, source = prices.result()
         if financial and financial.rejected:

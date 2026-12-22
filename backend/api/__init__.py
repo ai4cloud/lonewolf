@@ -1,6 +1,7 @@
 """Loopback only, same-origin JSON. No static access to the data tree."""
 
 import csv
+import json
 import re
 import sqlite3
 from typing import Annotated, Literal
@@ -15,9 +16,18 @@ from sqlmodel import Session, select
 
 from backend import evolution
 from backend.adapters.model import Strict
-from backend.api.read import book, chart, checkup, project
+from backend.api.read import (
+    book,
+    chart,
+    checkup,
+    project,
+    run_names,
+    stored_checkup,
+)
 from backend.cli import Submission, Vote, feedback, stats
 from backend.positions import Entry, change, parse_csv, portfolio
+from backend.research_view import metadata
+from backend.stock_names import resolve
 from backend.store import Data, Run
 
 CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -68,7 +78,7 @@ class ErrorBoundary:
 
 
 def create_app():
-    data = Data()
+    data = Data(existing=True)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
     @event.listens_for(data.engine, "connect")
@@ -161,6 +171,8 @@ def create_app():
                     "cutoff",
                 }
             )
+            | metadata(r, json.loads(r.coverage_json))
+            | {"ticker_names": run_names(s, r)}
             for r in s.exec(
                 select(Run).order_by(
                     Run.run_date.desc(), Run.session_type, Run.report_version.desc()
@@ -183,8 +195,11 @@ def create_app():
         return chart(s, data, ticker, run)
 
     @app.get("/api/portfolio")
-    def positions(s: DB):
-        return portfolio(s)
+    def positions(s: DB, run_id: str | None = None):
+        result = portfolio(s)
+        batch = s.get(Run, run_id) if run_id else None
+        codes = {p["ticker"] for p in result["positions"] + result["trades"]}
+        return result | {"ticker_names": resolve(s, codes, batch)}
 
     @app.post("/api/trades")
     def add(entry: Entry, s: DB):
@@ -201,6 +216,10 @@ def create_app():
     @app.delete("/api/trades/{ident}")
     def remove(ident: int, s: DB):
         return change(s, [], ident)
+
+    @app.get("/api/runs/{run_id}/health")
+    def saved_health(run: Batch, s: DB):
+        return stored_checkup(s, data, run)
 
     @app.post("/api/runs/{run_id}/health")
     def health(run: Batch, s: DB):

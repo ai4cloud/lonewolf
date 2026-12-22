@@ -7,6 +7,7 @@ from decimal import Decimal
 
 from backend.adapters.financial import EM, get
 from backend.adapters.ports import redact
+from backend.stock_names import valid_name
 
 FORECAST = "RPT_PUBLIC_OP_NEWPREDICT"
 UNLOCK = "RPT_LIFT_STAGE"
@@ -58,6 +59,7 @@ class RiskPages:
         self.queue = []
         self.results = defaultdict(list)
         self.counts = {}
+        self.stock_names = {}
 
     @property
     def more(self):
@@ -65,6 +67,9 @@ class RiskPages:
 
     def __call__(self, day, end, i):
         if i == 1:
+            self.stock_names = {}
+            self.results.clear()
+            self.counts.clear()
             self.queue = plan(day, end, self.pages)
         if not self.queue:
             return {}
@@ -116,6 +121,7 @@ class RiskPages:
         trading = {}
         names = {}
         invalid = set()
+        stock_names = {}
         for report, rows in self.results.items():
             for row in rows:
                 ticker = row["SECURITY_CODE"]
@@ -149,7 +155,14 @@ class RiskPages:
                     ):
                         invalid.add(ticker)
                     else:
-                        name = name.strip().upper()
+                        name = name.strip()
+                        if (
+                            report == NAMES
+                            and valid_name(name)
+                            and self.config.scrub(name) == name
+                        ):
+                            stock_names[ticker] = name
+                        name = name.upper()
                         names.setdefault(
                             ticker,
                             "*ST"
@@ -176,6 +189,7 @@ class RiskPages:
                         == (date.fromisoformat(day) - timedelta(days=1)).isoformat()
                     ):
                         trading.setdefault(ticker, "RESUMED")
+        self.stock_names = stock_names
         # No positive membership or forecast evidence => no permission to rank.
         return {
             t: dict(

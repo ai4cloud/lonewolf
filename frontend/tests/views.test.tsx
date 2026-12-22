@@ -19,9 +19,46 @@ const points = [
     ma888: 100,
     upper: 100 / 0.95,
     lower: 95,
+    volume: 1200,
+    amount_wan: 12,
   },
 ];
+const event = {
+  event_id: "ev",
+  tickers: ["000001"],
+  fact_summary: "模拟事件",
+  evidence_refs: [{ anchor: "第3页", text: "<script>alert(1)</script>" }],
+  facts: [{ quote: "逐字事实", level: "VERIFIED_FILING", evidence_ref: 0 }],
+  counterarguments: ["模拟反证"],
+  inferred_impact_and_assumptions: "",
+  elasticity: "",
+  falsification_conditions: ["交付期限变更"],
+  pending_fields: ["模拟待核"],
+  verification_level: "VERIFIED_FILING",
+  event_direction: "NEGATIVE_UPDATE",
+  signal_score: 83,
+  source_count: 3,
+  source_keys: ["模拟券商::研究团队", "合成券商::甲团队", "测试券商::乙团队"],
+  independent_source_count: 1,
+  original_fact_count: 1,
+  original_fact_basis: "按公告编号去重",
+};
 const series = {
+  ticker_name: "测试银行",
+  ticker_names: { "000001": "测试银行" },
+  events: [event],
+  candidates: {
+    picks: [
+      {
+        ticker: "000001",
+        name: "测试银行",
+        event_count: 1,
+        state: "MA888_APPROACHING",
+      },
+    ],
+    mentioned: [{ ticker: "000002", name: "测试科技", event_count: 1 }],
+    holdings: [],
+  },
   points,
   signals: [
     {
@@ -38,6 +75,8 @@ const run = {
   report_version: 1,
   rules_version: "2.1.1",
   run_id: "r",
+  mode_label: "离线演示",
+  market_as_of: "2026-12-18",
 };
 const arm = {
   pool: "BLOCKED",
@@ -51,23 +90,82 @@ const sources: Record<string, unknown> = {
   runs: [run],
   "runs/r": {
     brief: "收盘\n① 反证\n② 今日精选\n50/0（无跌停）\n③ 技术拦截\n④ 待核",
+    summary: {
+      inputs: 4,
+      noise: 1,
+      noise_rate: 0.25,
+      researched: 1,
+      positive: 1,
+      negative: 0,
+      reverse_alerts: 1,
+      run_cost_cny: "0.000012",
+      day_cost_cny: "0.020012",
+      budget_cny: "10.00",
+      remaining_cny: "9.979988",
+      usage_day: "2026-12-18",
+      mode: "demo",
+      zsxq_status: "有缺页",
+      pending: 1,
+    },
+    structured_brief: {
+      picks: [],
+      negatives: [event],
+      blocked: [],
+      technical_ready: true,
+      market_context: { regime: "OFFENSE", limit_up: 50, limit_down: 0 },
+      gaps: [{ category: "星球缺口", items: ["星球缺页"] }],
+    },
+    ticker_names: { "000001": "测试银行" },
     events: [
+      event,
       {
-        event_id: "ev",
-        tickers: ["000001"],
-        fact_summary: "模拟事件",
-        evidence_refs: [{ anchor: "第3页", text: script }],
+        ...event,
+        event_id: "ev2",
+        tickers: ["999999"],
+        fact_summary: "匿名标的待核事件",
+        verification_level: "PENDING",
+        event_direction: "POSITIVE",
+        evidence_refs: [],
+        facts: [],
       },
     ],
     gaps: ["缺页"],
-    decisions: [],
+    decisions: [
+      { refs: [], reason: "已进入模拟事件", entered: true },
+      { refs: [], reason: "过滤掉的模拟材料", noise: true },
+      { refs: [], reason: "未读取的模拟材料", pending: true },
+    ],
   },
   "runs/r/chart/000001": series,
-  portfolio: {
+  "runs/r/chart/000002": {
+    ...series,
+    ticker_name: "测试科技",
+    ticker_names: { "000002": "测试科技" },
+    events: [
+      {
+        ...event,
+        tickers: ["000002"],
+        fact_summary: "第二标的事件",
+        source_count: 2,
+        source_keys: event.source_keys.slice(0, 2),
+        verification_level: "CROSS_VERIFIED",
+        original_fact_basis: "暂无公告编号，按合并事件记 1",
+      },
+    ],
+  },
+  "runs/r/chart/999999": { points: [], signals: [] },
+  "portfolio?run_id=r": {
     positions: [
-      { ticker: "000001", quantity: 100, cost: "1200", average: "12" },
+      {
+        ticker: "000001",
+        quantity: 100,
+        cost: "1200",
+        average: "12",
+        realized: "0",
+      },
     ],
     trades: [],
+    ticker_names: { "000001": "测试银行" },
   },
   "runs/r/health": {
     items: [
@@ -81,6 +179,7 @@ const sources: Record<string, unknown> = {
   },
   "runs/r/ledger": {
     totals: {},
+    ticker_names: { "000001": "测试银行" },
     snapshot: { rules_version: "2.1.1" },
     pairs: [
       { ticker: "000001", event_id: "ev", group: "反事实", A: arm, B: arm },
@@ -127,7 +226,18 @@ async function click(label: string) {
 }
 test("作战室原文只作为文本，三键同批提交", async () => {
   await show();
+  expect(host.textContent).toContain("离线演示");
+  expect(host.textContent).toContain("25.0%");
   expect(host.textContent).toContain("无跌停");
+  expect(host.textContent).toContain("¥0.020012");
+  expect(host.textContent).toContain("测试银行 000001");
+  expect(host.textContent).toContain("999999");
+  expect(host.textContent).toContain("模拟反证");
+  expect(host.textContent).toContain("交付期限变更");
+  expect(host.textContent).toContain("模拟券商 / 研究团队");
+  expect(host.textContent).not.toMatch(
+    /PENDING_REVIEW|REJECT_BELOW_MA888|NEGATIVE_UPDATE|\["/
+  );
   expect(host.textContent).toContain("缺页");
   const dialog = host.querySelector("dialog")!;
   dialog.showModal = vi.fn();
@@ -160,27 +270,39 @@ test("前复权图表入参、非对称带、双止损及状态", async () => {
   ]);
   expect(config.stops.map((s) => s.price)).toEqual([96, 95]);
   expect(config.markers[0].text).toBe("上方逼近");
-  expect(host.textContent).toContain("结构止损 95");
+  expect(config.volume[0]).toMatchObject({ time: points[0].time, value: 1200 });
+  expect(host.textContent).toContain("结构止损");
+  expect(host.textContent).toContain("95.000");
+  expect(host.textContent).toContain("测试银行 000001");
 });
 test("持仓流水与独立反证", async () => {
   await show();
   await click("持仓与体检");
   expect(host.textContent).toContain("1200");
-  await click("生成或回看");
+  expect(host.textContent).toContain("测试银行 000001");
+  expect(request.mock.calls).toContainEqual([
+    "/api/runs/r/health",
+    expect.objectContaining({ method: "GET" }),
+  ]);
+  expect(
+    request.mock.calls.every(([, options]) => options.method === "GET")
+  ).toBe(true);
+  await click("重新体检");
   expect(host.textContent).toContain("订单撤销");
 });
 test("反事实池与双轨", async () => {
   await show();
   await click("A/B 账本");
-  await click("BLOCKED");
+  await click("拦截");
   for (const key of [
     "A 组",
     "B 组",
-    "signal_close",
-    "next_open",
+    "信号收盘",
+    "次日开盘",
     "T+20",
-    "SUSPENDED",
-    "冻结输入",
+    "停牌",
+    "原始 JSON",
+    "测试银行 000001",
   ])
     expect(host.textContent).toContain(key);
 });
@@ -238,9 +360,19 @@ test.each(["新增", "编辑", "删除", "导入"])(
   "%s成功清空旧报告，允许同批重查",
   async (mode) => {
     await show();
-    request.mockResolvedValueOnce(answer({ positions: [], trades: [buy] }));
+    const fetchDefault = request.getMockImplementation()!;
+    request.mockImplementationOnce((url, options) =>
+      url.includes("portfolio")
+        ? Promise.resolve(answer({ positions: [], trades: [buy] }))
+        : fetchDefault(url, options)
+    );
+    request.mockImplementationOnce((url, options) =>
+      url.includes("portfolio")
+        ? Promise.resolve(answer({ positions: [], trades: [buy] }))
+        : fetchDefault(url, options)
+    );
     await click("持仓与体检");
-    await click("生成或回看");
+    await click("重新体检");
     expect(host.textContent).toContain("订单撤销");
     request.mockResolvedValueOnce(answer({}));
     if (mode === "删除") {
@@ -276,7 +408,7 @@ test.each(["新增", "编辑", "删除", "导入"])(
               ],
       })
     );
-    await click("生成或回看");
+    await click("重新体检");
     if (mode === "删除") expect(host.textContent).toContain("本批无未平仓记录");
     else
       for (const text of [
@@ -309,7 +441,7 @@ test("未覆盖日历时显示待核交易日", async () => {
       ],
     })
   );
-  await click("生成或回看");
+  await click("重新体检");
   expect(host.textContent).toContain("持有 待核 交易日");
 });
 
@@ -323,7 +455,7 @@ test("保存期间先发的体检迟到时不回填旧报告", async () => {
         resolve = done;
       })
   );
-  await click("生成或回看");
+  await click("重新体检");
   request.mockResolvedValueOnce(answer({}));
   await submitForm(0);
   expect(host.textContent).toContain("流水已保存");
@@ -383,6 +515,17 @@ test("合成进化面板按显式操作审批回滚，差异仅作文本", async
   await click("进化诊断");
   expect(host.querySelector("script")).toBeNull();
   expect(host.textContent).toContain("Wilson 95%");
+  expect(host.textContent).not.toContain('"n": 15');
+  const raw = [...host.querySelectorAll("details")].find(
+    (el) =>
+      el.parentElement?.textContent?.includes("归因与检验证据") &&
+      el.querySelector("summary")?.textContent?.includes("原始 JSON")
+  )!;
+  await act(async () => {
+    raw.open = true;
+    raw.dispatchEvent(new Event("toggle"));
+  });
+  expect(host.textContent).toContain('"n": 15');
   expect(host.textContent).toContain(script);
   expect(request.mock.calls.every(([, o]) => o.method === "GET")).toBe(true);
   for (const label of ["生成 L1", "提炼 L2", "运行 L3", "人工批准", "回滚到"])
@@ -398,4 +541,81 @@ test("合成进化面板按显式操作审批回滚，差异仅作文本", async
     ["/api/evolution/approve", { proposal_id: "synthetic" }],
     ["/api/evolution/rollback", { version: "2.1.1", baseline: "2.1.2" }],
   ]);
+});
+
+test("帖子去向与精研筛选按各自状态切换", async () => {
+  await show();
+  const scholarly = host.querySelector('[aria-label="筛选精研事件"]')!;
+  const filter = async (group: Element, label: string) => {
+    const button = [...group.querySelectorAll("button")].find(
+      (x) => x.textContent === label
+    )!;
+    await act(async () => button.click());
+  };
+  expect(host.querySelectorAll(".research-card")).toHaveLength(2);
+  await filter(scholarly, "反向预警");
+  expect(host.querySelectorAll(".research-card")).toHaveLength(1);
+  await filter(scholarly, "正式披露 / 交叉验证");
+  expect(host.querySelectorAll(".research-card")).toHaveLength(1);
+  await filter(scholarly, "含待核项");
+  expect(host.querySelectorAll(".research-card")).toHaveLength(2);
+  const routes = host.querySelector<HTMLDetailsElement>(".routes")!;
+  expect(routes.open).toBe(false);
+  routes.open = true;
+  const group = routes.querySelector('[aria-label="筛选帖子去向"]')!;
+  expect(routes.querySelectorAll(".route-row")).toHaveLength(3);
+  for (const [tab, value] of [
+    ["已进事件", "已进入模拟事件"],
+    ["已过滤噪音", "过滤掉的模拟材料"],
+    ["缺口与待核", "未读取的模拟材料"],
+  ]) {
+    await filter(group, tab);
+    expect(routes.querySelectorAll(".route-row")).toHaveLength(1);
+    expect(routes.querySelector(".route-row")!.textContent).toContain(value);
+  }
+  await filter(group, "全部");
+  expect(routes.querySelectorAll(".route-row")).toHaveLength(3);
+});
+
+test("作战室跳图、标的清单切换及同批事件和原文联动", async () => {
+  await show();
+  await click("测试银行 000001");
+  expect(host.querySelector(".chart-main")?.textContent).toContain("模拟事件");
+  await click("测试科技 000002");
+  expect(
+    request.mock.calls.some(([url]) => url.endsWith("/chart/000002"))
+  ).toBe(true);
+  expect(host.querySelector(".chart-main")?.textContent).toContain(
+    "第二标的事件"
+  );
+  expect(host.querySelector(".chart-main")?.textContent).not.toContain(
+    "模拟事件"
+  );
+  expect(draw).toHaveBeenLastCalledWith(
+    expect.any(HTMLElement),
+    sources["runs/r/chart/000002"]
+  );
+  const dialog = host.querySelector("dialog")!;
+  dialog.showModal = vi.fn();
+  await click("原文");
+  expect(dialog.showModal).toHaveBeenCalled();
+  expect(dialog.textContent).toContain("第3页");
+});
+
+test("作战室与图下分列署名信源和原始事实，并保留核验等级", async () => {
+  await show();
+  const source = () =>
+    host.querySelector(".research-card .event-source")?.textContent;
+  expect(source()).toContain("署名信源 3 组");
+  expect(source()).toContain("原始事实计数 1（按公告编号去重）");
+  expect(source()).not.toContain("独立信源");
+  await click("测试银行 000001");
+  expect(source()).toContain("署名信源 3 组");
+  expect(source()).toContain("原始事实计数 1（按公告编号去重）");
+  await click("测试科技 000002");
+  expect(source()).toContain("署名信源 2 组");
+  expect(source()).toContain("原始事实计数 1（暂无公告编号，按合并事件记 1）");
+  expect(host.querySelector(".research-card")?.textContent).toContain(
+    "交叉验证"
+  );
 });

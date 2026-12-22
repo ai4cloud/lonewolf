@@ -6,14 +6,27 @@ from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal, localcontext
 
+from sqlalchemy import text
 from sqlmodel import select
 
 from backend.adapters.duck_worker import read
 from backend.adapters.market import read_market
 from backend.pipeline.technical import dec, pct
 from backend.positions import portfolio
+from backend.research_view import (
+    decisions as decision_views,
+)
+from backend.research_view import (
+    event_feedback,
+    event_view,
+    named,
+    observations,
+    structured,
+    summary,
+    ticker_codes,
+)
+from backend.stock_names import resolve
 from backend.store import (
-    Decision,
     Event,
     Health,
     Observation,
@@ -46,31 +59,71 @@ def prices(data, tickers):
         return json.loads(json.dumps(read(db, tickers), default=str, allow_nan=False))
 
 
-def project(s, run):
-    events = []
-    for event in s.exec(
-        select(Event)
-        .where(Event.run_id == run.run_id)
-        .order_by(Event.priority.desc(), Event.signal_score.desc())
-    ):
-        events.append(
-            {
-                k.removesuffix("_json"): json.loads(v)
-                if k.endswith("_json") or k == "falsification_conditions"
-                else v
-                for k, v in event.model_dump().items()
-            }
+def run_events(s, run):
+    return [
+        event_view(event)
+        for event in s.exec(
+            select(Event)
+            .where(Event.run_id == run.run_id)
+            .order_by(Event.priority.desc(), Event.signal_score.desc(), Event.event_id)
         )
-    decisions = [
-        dict(reason=r.reason, refs=json.loads(r.refs_json))
-        for r in s.exec(select(Decision).where(Decision.run_id == run.run_id))
     ]
+
+
+def run_names(s, run):
+    tickers = s.exec(select(Event.tickers_json).where(Event.run_id == run.run_id))
+    return resolve(
+        s, {ticker for value in tickers for ticker in json.loads(value)}, run
+    )
+
+
+def project(s, run):
+    events = run_events(s, run)
+    decisions = decision_views(s, run, events)
+    gaps = json.loads(run.gaps_json)
+    coverage = json.loads(run.coverage_json)
     return dict(
         brief=run.brief,
         events=events,
         decisions=decisions,
-        gaps=json.loads(run.gaps_json),
-        coverage=json.loads(run.coverage_json),
+        gaps=gaps,
+        coverage=coverage,
+        summary=summary(s, run, coverage, events, decisions, gaps),
+        structured_brief=structured(s, run, events, gaps, coverage),
+        ticker_names=named(s, run, events),
+        feedback=event_feedback(s, run),
+    )
+
+
+def chart_context(s, run, ticker=None):
+    events = run_events(s, run)
+    positions = {p["ticker"] for p in portfolio(s)["positions"] if p["quantity"]}
+    mentions = ticker_codes(events)
+    rows = observations(s, run)
+    states = {o.ticker: o.state for o in reversed(rows)}
+    picks = list(dict.fromkeys(o.ticker for o in rows if o.pool == "PICK"))
+    codes = positions | mentions | set(picks) | ({ticker} if ticker else set())
+    names = resolve(s, codes, run)
+
+    def items(codes):
+        return [
+            dict(
+                ticker=code,
+                name=names.get(code),
+                state=states.get(code),
+                event_count=sum(code in event["tickers"] for event in events),
+            )
+            for code in codes
+        ]
+
+    return (
+        events,
+        names,
+        dict(
+            picks=items(picks),
+            mentioned=items(sorted(mentions)),
+            holdings=items(sorted(positions)),
+        ),
     )
 
 
@@ -119,6 +172,8 @@ def chart(s, data, ticker, run):
             dict(
                 time=b["trade_date"],
                 **{key: b[key] for key in ("open", "high", "low", "close")},
+                volume=b.get("volume"),
+                amount_wan=b.get("amount_wan"),
                 ma20=avg(cfg["ma20_period"]),
                 ma888=ma,
                 lower=ma * (1 - pct(setup["shallow_break_max_below_pct"]))
@@ -127,7 +182,13 @@ def chart(s, data, ticker, run):
                 upper=ma / (1 - pct(setup["approaching_drop_pct_max"])) if ma else None,
             )
         )
+    events, names, candidates = chart_context(s, run, ticker)
     return dict(
+        ticker_name=names.get(ticker),
+        events=[event for event in events if ticker in event["tickers"]],
+        candidates=candidates,
+        ticker_names=names,
+        feedback=event_feedback(s, run),
         points=json.loads(json.dumps(points, default=float)),
         signals=json.loads(
             json.dumps([signal(o.model_dump(), bars) for o in selected], default=float)
@@ -172,21 +233,30 @@ def book(s, run):
         arms = "".join(a for a in "AB" if pair[a]["pool"] == "PICK")
         pair["group"] = {"AB": "共同", "A": "仅A", "B": "仅B", "": "反事实"}[arms]
     totals = {}
+    pending_settlements = {}
     for arm in "AB":
         all_rows = [pair[arm] for pair in pairs.values()]
         picks = [row for row in all_rows if row["pool"] == "PICK"]
         for scope, rows in [("all", all_rows), ("picks", picks)]:
             missed = sum(row["execution"] not in ("OPEN", "WAITING") for row in rows)
-            totals[arm + "_" + scope] = dict(
+            key = arm + "_" + scope
+            totals[key] = dict(
                 total=len(rows),
                 missed=missed,
                 waiting=sum(row["execution"] == "WAITING" for row in rows),
                 ratio=missed / len(rows) if rows else None,
             )
+            pending_settlements[key] = sum(
+                not set(json.loads(row["terms"]).get("horizons", []))
+                <= {window["horizon"] for window in row["windows"]}
+                for row in rows
+            )
     snap = s.get(Snapshot, run.run_id)
     return dict(
         pairs=list(pairs.values()),
+        ticker_names=resolve(s, {p["ticker"] for p in pairs.values()}, run),
         totals=totals,
+        pending_settlements=pending_settlements,
         snapshot=json.loads(snap.inputs) if snap else None,
     )
 
@@ -353,11 +423,32 @@ def examine(inputs, item):
     )
 
 
+def stored_checkup(s, data, run):
+    columns = {r[1] for r in s.exec(text("pragma table_info(health)"))}
+    if "input_fingerprint" not in columns:
+        return None
+    saved = s.get(Health, run.run_id)
+    if not saved or not saved.input_fingerprint:
+        return None
+    inputs = health_inputs(s, data, run)
+    return (
+        json.loads(saved.result)
+        if saved.input_fingerprint == fingerprint(inputs)
+        else None
+    )
+
+
+def fingerprint(inputs):
+    return hashlib.sha256(dump(inputs).encode()).hexdigest()
+
+
 def checkup(s, data, run):
     inputs = health_inputs(s, data, run)
-    fingerprint = hashlib.sha256(dump(inputs).encode()).hexdigest()
-    saved = s.get(Health, run.run_id)
-    if saved and saved.input_fingerprint == fingerprint:
+    digest = fingerprint(inputs)
+    columns = {r[1] for r in s.exec(text("pragma table_info(health)"))}
+    legacy = "input_fingerprint" not in columns
+    saved = None if legacy else s.get(Health, run.run_id)
+    if saved and saved.input_fingerprint == digest:
         return json.loads(saved.result)
     result = [examine(inputs, item) for item in inputs["items"]]
     result.sort(key=lambda p: not p["negative"])
@@ -367,9 +458,19 @@ def checkup(s, data, run):
     payload = json.dumps(
         report, ensure_ascii=False, sort_keys=True, default=float, allow_nan=False
     )
+    if legacy:
+        s.execute(
+            text(
+                "insert into health (run_id, result) values (:run_id, :result) "
+                "on conflict(run_id) do update set result = excluded.result"
+            ),
+            {"run_id": run.run_id, "result": payload},
+        )
+        s.commit()
+        return json.loads(payload)
     saved = saved or Health(run_id=run.run_id)
     saved.result = payload
-    saved.input_fingerprint = fingerprint
+    saved.input_fingerprint = digest
     s.add(saved)
     s.commit()
     return json.loads(payload)

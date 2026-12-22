@@ -2,6 +2,7 @@ import { createRoot } from "react-dom/client";
 import {
   CandlestickSeries,
   LineSeries,
+  HistogramSeries,
   createChart,
   createSeriesMarkers,
 } from "lightweight-charts";
@@ -25,12 +26,26 @@ const draw: Draw = (el, series) => {
     wickDownColor: "#008066",
   });
   candles.setData(series.points);
-  const { lines, markers, stops } = layers(series);
+  const { lines, markers, stops, volume } = layers(series);
+  const volumeBars = chart.addSeries(
+    HistogramSeries,
+    {
+      priceFormat: { type: "volume" },
+      lastValueVisible: false,
+      priceLineVisible: false,
+    },
+    1
+  );
+  volumeBars.setData(volume);
+  const [pricePane, volumePane] = chart.panes();
+  volumePane.setHeight(Math.max(68, Math.floor(el.clientHeight * 0.25)));
+  pricePane.setHeight(Math.max(180, Math.floor(el.clientHeight * 0.72)));
   for (const { data, ...options } of lines)
     chart
       .addSeries(LineSeries, {
         ...options,
         lineWidth: 1,
+        lastValueVisible: false,
         priceLineVisible: false,
       })
       .setData(data);
@@ -39,6 +54,7 @@ const draw: Draw = (el, series) => {
   const n = series.points.length;
   const signal = series.points.findIndex((p) => p.time === markers[0]?.time);
   const fit = () => {
+    volumePane.setHeight(Math.max(68, Math.floor(el.clientHeight * 0.25)));
     const compact = el.clientWidth < 600;
     chart.timeScale().setVisibleLogicalRange({
       from: Math.max(0, (signal < 0 ? n : signal) - (compact ? 38 : 110)),
