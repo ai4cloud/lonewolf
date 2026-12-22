@@ -1,5 +1,6 @@
 """Date-scoped Eastmoney reports. Emit only after checking all page counts."""
 
+import json
 import re
 from collections import defaultdict
 from datetime import date, timedelta
@@ -13,6 +14,9 @@ FORECAST = "RPT_PUBLIC_OP_NEWPREDICT"
 UNLOCK = "RPT_LIFT_STAGE"
 HALT = "RPT_CUSTOM_SUSPEND_DATA_INTERFACE"
 NAMES = "RPT_VALUEANALYSIS_DET"
+MAX_REQUESTS = 28
+PAGE_SIZE = 10000
+CACHE_VERSION = "_eastmoney_schema"
 
 
 def day_of(value):
@@ -59,7 +63,12 @@ class RiskPages:
         self.queue = []
         self.results = defaultdict(list)
         self.counts = {}
+        self.seen = defaultdict(set)
         self.stock_names = {}
+
+    @property
+    def cache_version(self):
+        return "sparse-forecast-v1" if self.pages > 3 else "forecast-only-v1"
 
     @property
     def more(self):
@@ -70,6 +79,7 @@ class RiskPages:
             self.stock_names = {}
             self.results.clear()
             self.counts.clear()
+            self.seen.clear()
             self.queue = plan(day, end, self.pages)
         if not self.queue:
             return {}
@@ -84,7 +94,7 @@ class RiskPages:
                 sortColumns=sort,
                 sortTypes=order,
                 pageNumber=number,
-                pageSize=10000,
+                pageSize=PAGE_SIZE,
                 source="WEB",
                 client="WEB",
             ),
@@ -99,19 +109,37 @@ class RiskPages:
             or count < 0
             or pages < 0
             or not isinstance(rows, list)
-            or (count and (pages < number or not rows))
+            or (count and (pages < number or not rows or len(rows) > PAGE_SIZE))
             or (not count and (rows or pages > 1))
-            or self.counts.setdefault(report, (count, pages)) != (count, pages)
         ):
             raise ValueError
+        # The first page reveals the effective page size when the server
+        # caps a larger request (for example at 500 rows).
+        expected_count, expected_pages, size = self.counts.setdefault(
+            report, (count, pages, len(rows))
+        )
+        if (
+            (count, pages) != (expected_count, expected_pages)
+            or i + len(self.queue) + pages - number > MAX_REQUESTS
+            or (
+                count
+                and (
+                    pages != (count + size - 1) // size
+                    or len(rows) != min(size, count - size * (number - 1))
+                )
+            )
+        ):
+            raise ValueError
+        keys = {json.dumps(row, sort_keys=True) for row in rows}
+        if self.seen[report] & keys:
+            raise ValueError
+        self.seen[report].update(keys)
         self.results[report].extend(rows)
         if number < pages:
             self.queue.append((job, number + 1))
         elif len(self.results[report]) != count:
             raise ValueError
         if self.queue:
-            if i >= 5:
-                raise ValueError
             return {}
         return self.merge(day, end)
 
@@ -120,7 +148,6 @@ class RiskPages:
         unlocks = defaultdict(list)
         trading = {}
         names = {}
-        invalid = set()
         stock_names = {}
         for report, rows in self.results.items():
             for row in rows:
@@ -136,12 +163,13 @@ class RiskPages:
                     value = row.get("PREDICT_TYPE")
                     if (
                         not isinstance(value, str)
+                        or not value.strip()
+                        or not re.fullmatch(r"[\w，。 +%.-]+", value)
                         or self.config.scrub(value) != value
                         or redact(value) != value
                     ):
-                        invalid.add(ticker)
-                    else:
-                        forecasts.setdefault(ticker, value)
+                        raise ValueError
+                    forecasts.setdefault(ticker, value)
                 if report == NAMES or (self.pages == 3 and report == FORECAST):
                     if report == NAMES and (
                         day_of(row["TRADE_DATE"]) != day or ticker in names
@@ -150,27 +178,18 @@ class RiskPages:
                     name = row.get("SECURITY_NAME_ABBR")
                     if (
                         not isinstance(name, str)
-                        or not name.strip()
-                        or name.strip() in ("-", "--")
+                        or not valid_name(name.strip())
+                        or self.config.scrub(name) != name
                     ):
-                        invalid.add(ticker)
-                    else:
-                        name = name.strip()
-                        if (
-                            report == NAMES
-                            and valid_name(name)
-                            and self.config.scrub(name) == name
-                        ):
-                            stock_names[ticker] = name
-                        name = name.upper()
-                        names.setdefault(
-                            ticker,
-                            "*ST"
-                            if "*ST" in name
-                            else "ST"
-                            if "ST" in name
-                            else "NORMAL",
-                        )
+                        raise ValueError
+                    name = name.strip()
+                    if report == NAMES:
+                        stock_names[ticker] = name
+                    name = name.upper()
+                    names.setdefault(
+                        ticker,
+                        "*ST" if "*ST" in name else "ST" if "ST" in name else "NORMAL",
+                    )
                 if report == UNLOCK:
                     when = day_of(row["FREE_DATE"])
                     if not day <= when <= end:
@@ -190,13 +209,19 @@ class RiskPages:
                     ):
                         trading.setdefault(ticker, "RESUMED")
         self.stock_names = stock_names
-        # No positive membership or forecast evidence => no permission to rank.
+        # Only a complete dated names report defines membership for stocks
+        # absent from the sparse forecast report.
+        tickers = (
+            names
+            if NAMES in self.results and FORECAST in self.results
+            else (names.keys() & forecasts.keys())
+        )
         return {
             t: dict(
                 st=names[t],
                 trading=trading.get(t, "NORMAL"),
-                forecast=forecasts[t],
+                forecast=forecasts.get(t, "无当期预告"),
                 unlocks=unlocks[t],
             )
-            for t in names.keys() & forecasts.keys() - invalid
+            for t in tickers
         }

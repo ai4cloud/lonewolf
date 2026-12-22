@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -15,12 +16,15 @@ from conftest import put, rows
 from fastapi.testclient import TestClient
 from test_live import DEEP, GLM, SCREEN, answer, configure
 
+from backend.adapters.eastmoney import CACHE_VERSION, MAX_REQUESTS, RiskPages
 from backend.adapters.financial import Financial, midnight
 from backend.adapters.live_config import load_live
-from backend.adapters.market import Gap, read_market
+from backend.adapters.market import Gap, read_market, risk_batch
+from backend.adapters.ports import Ports
 from backend.api import create_app
 from backend.cli import main
 from backend.pipeline import execute
+from backend.stock_names import valid_name
 from backend.store import (
     Event,
     Filing,
@@ -411,7 +415,9 @@ def test_b203_quota_race_and_tomorrow(data, api, cli, reserve):
     assert all(json.loads(r.coverage_json)["market_ready"] is reserve for r in results)
     assert rows(SourceDay)[0].daily_limited
     keys = [r.headers["X-api-key"] for r in calls(api)]
-    assert keys == [MAIN] + ([BACKUP] * 12 if reserve else [])
+    assert keys == [MAIN] + ([BACKUP] * 11 if reserve else [])
+    if reserve:
+        assert Counter(r.url.path for r in calls(api))[ACTIONS] == 1
     assert len(calls(api, EAST)) == 4
     api.day = (date.fromisoformat(DAY) + timedelta(days=1)).isoformat()
     api.stats["trade_date"] = api.day
@@ -517,6 +523,7 @@ def test_b205_preserve_recover(data, api, cli, fault):
         len(rows(Observation)) == 2
         and rows(Event)[-1].parent_event_id == rows(Event)[0].event_id
     )
+    assert Counter(r.url.path for r in calls(api))[DELTA] == 2
     assert len(calls(api, "open.bigmodel.cn")) == 3
     assert len([u for u in rows(Usage) if u.stage == "deep"]) == 1
 
@@ -572,7 +579,7 @@ def test_b206_batch(data, api, cli):
         "missing",
         "stale",
         "partial",
-        "empty",
+        "empty_without_names",
         "timeout",
         "truncated",
         "negative",
@@ -605,8 +612,9 @@ def test_b206_unknown_and_reject(data, api, cli, problem):
         api.risk[NAMES][0]["TRADE_DATE"] = "2026-12-17"
     elif problem == "partial":
         del api.risk[FORECAST][0]["PREDICT_TYPE"]
-    elif problem == "empty":
+    elif problem == "empty_without_names":
         api.risk[FORECAST] = []
+        api.risk[NAMES] = []
     elif problem == "timeout":
         api.replies["/api/data/v1/get"] = [httpx.ReadTimeout(SIGN)]
     else:
@@ -775,8 +783,6 @@ def test_b207_date_cursor(data, api, cli):
 
 
 def test_b300_latest_forecast_name(data, api):
-    from backend.adapters.eastmoney import RiskPages
-
     pages = RiskPages(3, load_live(lambda _: None, market=True, llm=False))
     latest = api.risk[FORECAST][0] | {"SECURITY_NAME_ABBR": "*ST模拟"}
     pages.results[FORECAST] = [
@@ -797,3 +803,566 @@ def test_b300_empty_message_daily_limit(data, api, cli):
     cli("run", "--live-market")
     assert rows(SourceDay)[0].daily_limited
     assert len(calls(api)) == 1
+
+
+class BrokenDownload(httpx.SyncByteStream):
+    def __init__(self, prefix=b"", error=httpx.ReadError):
+        self.prefix = prefix
+        self.error = error
+
+    def __iter__(self):
+        yield self.prefix
+        raise self.error(SIGN)
+
+
+def test_field_download_resumes_written_bytes(data, api, cli):
+    payload = api.daily
+    api.replies["/daily"] = [
+        httpx.Response(
+            200,
+            headers={"Content-Length": str(len(payload)), "Accept-Ranges": "bytes"},
+            stream=BrokenDownload(payload[:37]),
+        ),
+        httpx.Response(
+            206,
+            headers={"Content-Range": f"bytes 37-{len(payload) - 1}/{len(payload)}"},
+            content=payload[37:],
+        ),
+    ]
+    cli("run", "--live-market")
+    assert [r.headers.get("Range") for r in calls(api, HOST)][:2] == [None, "bytes=37-"]
+    assert json.loads(rows(Run)[0].coverage_json)["market_ready"]
+
+
+def test_field_official_breadth_and_larger_up_pool(data, api, cli):
+    api.stats["limit_up_stock_count"] = 31
+    codes = [f"{i:06}.SZ" for i in range(1, 36)] + ["000036.SZ"]
+    api.replies[UP] = [
+        envelope(
+            dict(
+                pagination=dict(total=36, page=1),
+                item=[dict(thscode=code) for code in codes],
+            )
+        )
+    ]
+    api.replies[DOWN] = [
+        envelope(
+            dict(pagination=dict(total=1, page=1), item=[dict(thscode="000037.SZ")])
+        )
+    ]
+    api.daily = parquet(
+        data,
+        f"""select '000036.SZ' thscode,'CNY' currency,
+        '1d' as "interval",'none' adjusted,{midnight(DAY)}-i*86400000 date_ms,
+        100.0 open_price,100.0 high_price,100.0 low_price,100.0 close_price,
+        131408651.0::double volume, 1000000000.0 turnover from range(25) t(i)""",
+    )
+    cli("run", "--live-market")
+    assert json.loads(rows(Run)[0].coverage_json)["market_ready"], rows(Run)[
+        0
+    ].gaps_json
+    db = read_market(data)
+    breadth = db["wb_market_breadth_daily"][0]
+    assert (breadth["limit_up"], breadth["limit_ratio"]) == (31, 31)
+    assert db["v_daily"][-1]["status"] == "LIMIT_UP"
+
+
+def test_field_shanghai_dst_factor(data, api, cli):
+    api.factors = parquet(
+        data,
+        """select '000001.SZ' thscode, '000001' ticker,
+        673110000000::bigint ex_date_ms, 0.3 dividend_per_share, 0.4 per_share_bonus,
+        0.0 allotment_ratio, 0.0 allotment_price, 'CNY' currency""",
+    )
+    cli("run", "--live-market")
+    assert json.loads(rows(Run)[0].coverage_json)["market_ready"], rows(Run)[
+        0
+    ].gaps_json
+
+
+def test_field_risk_pages_and_sparse_forecasts(data, api, cli):
+    api.day = api.stats["trade_date"] = "2026-12-22"
+    api.daily = dump(data, api.day)
+    api.delta = dump(data, api.day, n=10)
+    forecast = [
+        api.risk[FORECAST][0] | {"SECURITY_CODE": f"{i:06}"} for i in range(2, 84)
+    ]
+    unlock = [
+        dict(SECURITY_CODE=f"{i:06}", FREE_DATE="2027-01-21", FREE_RATIO=0.03)
+        for i in range(2, 167)
+    ]
+    halt = [
+        dict(SECURITY_CODE=f"{i:06}", SUSPEND_START_DATE=api.day, SUSPEND_END_TIME=None)
+        for i in range(2, 13)
+    ]
+    names = [
+        dict(
+            SECURITY_CODE=f"{i:06}", TRADE_DATE=api.day, SECURITY_NAME_ABBR="星环科技-U"
+        )
+        for i in range(1, 5584)
+    ]
+    api.replies["/api/data/v1/get"] = [
+        httpx.Response(
+            200,
+            json=dict(
+                success=True,
+                code=0,
+                result=dict(
+                    count=len(records),
+                    pages=(len(records) + 499) // 500,
+                    data=records[offset : offset + 500],
+                ),
+            ),
+        )
+        for records in [forecast, unlock, halt, names]
+        for offset in range(0, len(records), 500)
+    ]
+    inbox(data)
+    cli("run", "--live-market")
+    assert len(calls(api, EAST)) == 15
+    assert api.waits == [1.2] * 14
+    saved = json.loads(rows(SourceDay)[0].risks)
+    assert saved.pop(CACHE_VERSION) == "sparse-forecast-v1"
+    assert len(saved) == 5583 and saved["000001"]["forecast"] == "无当期预告"
+    assert saved["000002"]["forecast"] == "预增"
+    assert saved["000002"]["trading"] == "SUSPENDED"
+    assert saved["000166"]["unlocks"] == [{"day": "2027-01-21", "pct": 3}]
+    assert len(rows(StockName)) == 5583 and len(rows(Observation)) == 2
+    cli("run", "--live-market", "--version", "2")
+    assert len(calls(api, EAST)) == 15
+    assert json.loads(rows(Run)[-1].coverage_json)["market_ready"]
+
+
+def interrupted(
+    payload, *, ranges=True, error=httpx.ReadError, offset=37, etag='"dump"'
+):
+    headers = {"Content-Length": str(len(payload)), "ETag": etag}
+    if ranges:
+        headers["Accept-Ranges"] = "bytes"
+    return httpx.Response(
+        200, headers=headers, stream=BrokenDownload(payload[:offset], error)
+    )
+
+
+def remaining(payload, offset=37, *, status=206, headers=None):
+    return httpx.Response(
+        status,
+        headers={
+            "Content-Range": f"bytes {offset}-{len(payload) - 1}/{len(payload)}",
+            "ETag": '"dump"',
+        }
+        | (headers or {}),
+        content=payload[offset:],
+    )
+
+
+@pytest.mark.parametrize("fault", [None, "host", "etag", "403-again"])
+def test_field_refresh_once_and_resume(data, api, cli, caplog, fault):
+    caplog.set_level(logging.DEBUG)
+    suffix = "replacement-mock-signature"
+    refreshed_host = "other.example.invalid" if fault == "host" else HOST
+    api.replies[DAILY] = [
+        envelope(dict(presigned_url=f"https://{HOST}/daily?Signature={SIGN}")),
+        envelope(
+            dict(presigned_url=f"https://{refreshed_host}/daily?Signature={suffix}")
+        ),
+    ]
+    api.replies["/daily"] = [
+        interrupted(api.daily, error=httpx.ReadTimeout, offset=2),
+        httpx.Response(403, text=SIGN),
+        httpx.Response(403, text=suffix)
+        if fault == "403-again"
+        else remaining(
+            api.daily, 2, headers={"ETag": '"changed"'} if fault == "etag" else {}
+        ),
+    ]
+    cli("run", "--live-market")
+    requests = [r for r in calls(api, HOST) if r.url.path == "/daily"]
+    assert [r.headers.get("Range") for r in requests] == (
+        [None, "bytes=2-"] if fault == "host" else [None, "bytes=2-", "bytes=2-"]
+    )
+    assert all("X-api-key" not in r.headers for r in requests)
+    assert all(r.headers.get("If-Range") == '"dump"' for r in requests[1:])
+    assert Counter(r.url.path for r in calls(api))[DAILY] == 2
+    assert data.path("market.duckdb").exists() is (fault is None)
+    assert suffix not in caplog.text and suffix not in rows(Run)[0].brief
+    assert_clean(data, caplog)
+    if fault is None:
+        for manifest in data.path("cache").glob("*.json"):
+            assert set(json.loads(manifest.read_text())) == {
+                "day",
+                "kind",
+                "size",
+                "sha256",
+            }
+            assert (
+                suffix not in manifest.read_text() and SIGN not in manifest.read_text()
+            )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "full-200",
+        "start",
+        "total",
+        "end",
+        "length",
+        "short",
+        "183897744-short",
+        "oversize",
+        "bad-head",
+        "empty",
+        "no-length",
+        "exhausted",
+        "no-range",
+        "no-range-twice",
+    ],
+)
+def test_field_download_bounds(data, api, cli, caplog, fault):
+    caplog.set_level(logging.DEBUG)
+    payload = api.daily
+    total = len(payload)
+    second = {
+        "full-200": httpx.Response(200, content=payload),
+        "start": remaining(
+            payload, headers={"Content-Range": f"bytes 36-{total - 1}/{total}"}
+        ),
+        "total": remaining(
+            payload, headers={"Content-Range": f"bytes 37-{total}/{total + 1}"}
+        ),
+        "end": remaining(
+            payload, headers={"Content-Range": f"bytes 37-{total - 2}/{total}"}
+        ),
+        "length": remaining(payload, headers={"Content-Length": "37"}),
+    }
+    first = {
+        "short": httpx.Response(
+            200, headers={"Content-Length": str(total)}, content=payload[:-1]
+        ),
+        "183897744-short": httpx.Response(
+            200,
+            headers={"Content-Length": "183897744", "Accept-Ranges": "bytes"},
+            content=payload,
+        ),
+        "oversize": httpx.Response(
+            200, headers={"Content-Length": str(2**31 + 1)}, content=payload
+        ),
+        "bad-head": httpx.Response(200, content=b"xPAR1" + payload),
+        "empty": httpx.Response(200, content=b""),
+        "no-length": httpx.Response(200, stream=httpx.ByteStream(payload)),
+    }
+    if fault in second:
+        replies = [interrupted(payload), second[fault]]
+        offsets = [None, "bytes=37-"]
+    elif fault in first:
+        replies = [first[fault]]
+        offsets = [None]
+    elif fault == "exhausted":
+        replies = [interrupted(payload)] + [httpx.ReadTimeout(SIGN) for _ in range(4)]
+        offsets = [None] + ["bytes=37-"] * 4
+    else:
+        replies = [interrupted(payload, ranges=False)]
+        replies.append(
+            httpx.Response(200, content=payload, headers={"ETag": '"dump"'})
+            if fault == "no-range"
+            else interrupted(payload, ranges=False)
+        )
+        offsets = [None, None]
+    api.replies["/daily"] = replies
+    cli("run", "--live-market")
+    assert [
+        r.headers.get("Range") for r in calls(api, HOST) if r.url.path == "/daily"
+    ] == offsets
+    assert data.path("market.duckdb").exists() is (fault == "no-range")
+    assert bool(list(data.path("cache").glob("*.parquet"))) is (fault == "no-range")
+    assert_clean(data, caplog)
+
+
+@pytest.mark.parametrize(
+    "damage", [None, "truncated", "same-size", "symlink", "hardlink", "kind", "day"]
+)
+def test_field_same_day_cache(data, api, cli, damage):
+    cli("run", "--live-market")
+    cli("run", "--live-market", "--version", "2")
+    initial = Counter(r.url.path for r in calls(api))
+    assert initial[DAILY] == initial[DELTA] == initial[ACTIONS] == 1
+    cache_dir = data.path("cache")
+    cached = cache_dir / f"{DAY}.daily-k-10d.parquet"
+    manifest = cached.with_suffix(".json")
+    if damage == "truncated":
+        cached.write_bytes(cached.read_bytes()[:5])
+    if damage == "same-size":
+        contents = cached.read_bytes()
+        cached.write_bytes(contents[:8] + bytes([contents[8] ^ 1]) + contents[9:])
+    if damage in ("symlink", "hardlink"):
+        outside = data.path("untrusted.parquet")
+        cached.rename(outside)
+        if damage == "symlink":
+            cached.symlink_to(outside)
+        else:
+            os.link(outside, cached)
+    if damage in ("kind", "day"):
+        payload = json.loads(manifest.read_text())
+        payload[damage] = {"kind": "daily-k", "day": "2026-12-17"}[damage]
+        manifest.write_text(json.dumps(payload))
+    cli("run", "--live-market", "--version", "3")
+    final = Counter(r.url.path for r in calls(api))
+    expected = Counter({INDEX: 1, STATS: 1, UP: 1, DOWN: 1})
+    if damage is not None:
+        expected[DELTA] = 1
+    assert final == initial + expected
+    assert json.loads(rows(Run)[-1].coverage_json)["market_ready"]
+    if damage in ("symlink", "hardlink"):
+        assert outside.read_bytes() == api.delta
+
+
+@pytest.mark.parametrize(
+    ("official", "pool", "ready"),
+    [
+        (36, 36, True),
+        (37, 36, False),
+        (True, 1, False),
+        (1.0, 1, False),
+        (None, 1, False),
+        (-1, 1, False),
+        (0, 0, True),
+        (0, 1, True),
+        (0, False, False),
+        (0, 0.0, False),
+        (0, -1, False),
+        (0, None, False),
+    ],
+)
+def test_field_breadth_count_edges(data, api, cli, official, pool, ready):
+    api.stats["limit_up_stock_count"] = official
+    items = (
+        [dict(thscode=f"{i:06}.SZ") for i in range(1, pool + 1)]
+        if type(pool) is int
+        else []
+    )
+    api.replies[UP] = [envelope(dict(pagination=dict(total=pool, page=1), item=items))]
+    cli("run", "--live-market")
+    assert json.loads(rows(Run)[0].coverage_json)["market_ready"] is ready
+    if ready:
+        (breadth,) = read_market(data)["wb_market_breadth_daily"]
+        assert breadth["limit_up"] == official and breadth["limit_ratio"] is None
+
+
+def test_field_empty_forecasts_and_legacy_cache(data, api, cli):
+    put(SourceDay(day=DAY, risks=json.dumps({"000002": {"forecast": "预增"}})))
+    api.risk[FORECAST] = []
+    inbox(data)
+    cli("run", "--live-market")
+    risk = json.loads(rows(SourceDay)[0].risks)["000001"]
+    assert risk == dict(
+        st="NORMAL", trading="NORMAL", forecast="无当期预告", unlocks=[]
+    )
+    assert len(calls(api, EAST)) == 4 and len(rows(Observation)) == 2
+
+
+def test_field_three_report_mode_keeps_absence_unknown(data, api):
+    policy = rules()
+    policy["market"]["risk_pages"] = 3
+    adapter = RiskPages(3, load_live(lambda _: None, market=True, llm=False))
+    api.risk[FORECAST] = []
+    assert (
+        risk_batch(Ports(risk_page=adapter, sleep=api.waits.append), DAY, policy) == {}
+    )
+    assert [r.url.params["reportName"] for r in calls(api, EAST)] == [
+        FORECAST,
+        UNLOCK,
+        HALT,
+    ]
+    assert api.waits == [1.2, 1.2] and adapter.stock_names == {}
+
+
+def test_field_risk_exact_request_budget(data, api):
+    plan = rules()
+    adapter = RiskPages(4, load_live(lambda _: None, market=True, llm=False))
+    count = MAX_REQUESTS - 3
+    api.replies["/api/data/v1/get"] = [risk_reply(0, 0, []) for _ in range(3)] + [
+        risk_reply(count, count, [api.risk[NAMES][0] | {"SECURITY_CODE": f"{n:06}"}])
+        for n in range(1, count + 1)
+    ]
+    result = risk_batch(Ports(risk_page=adapter, sleep=api.waits.append), DAY, plan)
+    assert len(result) == count and len(calls(api, EAST)) == MAX_REQUESTS
+    assert api.waits == [1.2] * (MAX_REQUESTS - 1)
+
+
+def risk_reply(count, pages, records):
+    return httpx.Response(
+        200,
+        json=dict(
+            code=0, success=True, result=dict(count=count, pages=pages, data=records)
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "limit",
+        "count",
+        "pages",
+        "repeat",
+        "truncated",
+        "missing",
+        "wrong_day",
+        "future_forecast",
+    ],
+)
+def test_field_risk_page_rejection_and_retry(data, api, cli, fault):
+    first = api.risk[NAMES][0]
+    second = first | {"SECURITY_CODE": "000002"}
+    forecast = api.risk[FORECAST]
+    api.replies["/api/data/v1/get"] = [
+        risk_reply(1, 1, [forecast[0] | {"NOTICE_DATE": "2026-12-19"}])
+        if fault == "future_forecast"
+        else risk_reply(0, 0, []),
+        risk_reply(0, 0, []),
+        risk_reply(0, 0, []),
+        risk_reply(MAX_REQUESTS - 2, MAX_REQUESTS - 2, [first])
+        if fault == "limit"
+        else risk_reply(2, 2, [first]),
+        {
+            "count": risk_reply(3, 2, [second]),
+            "pages": risk_reply(2, 3, [second]),
+            "repeat": risk_reply(2, 2, [first]),
+            "truncated": risk_reply(2, 2, []),
+            "missing": httpx.Response(503, json={}),
+            "wrong_day": risk_reply(2, 2, [second | {"TRADE_DATE": "2026-12-17"}]),
+            "future_forecast": risk_reply(2, 2, [second]),
+            "limit": risk_reply(2, 2, [second]),
+        }[fault],
+    ]
+    inbox(data)
+    cli("run", "--live-market")
+    assert (
+        rows(SourceDay)[0].risks is None
+        and not rows(StockName)
+        and not rows(Observation)
+    )
+    assert "UNKNOWN_PENDING" in rows(Run)[0].brief
+    first_count = len(calls(api, EAST))
+    assert first_count == (4 if fault == "limit" else 5)
+    api.replies.clear()
+    api.risk[FORECAST] = []
+    # Force the next version to reprocess the catalyst when only the risk batch failed.
+    inbox(data)
+    cli("run", "--live-market", "--version", "2")
+    assert len(calls(api, EAST)) == first_count + 4
+    assert json.loads(rows(SourceDay)[0].risks)["000001"]["forecast"] == "无当期预告"
+
+
+@pytest.mark.parametrize(
+    ("name", "valid"),
+    [
+        ("星环科技-U", True),
+        ("优刻得-W", True),
+        ("云从科技-UW", True),
+        ("*ST模拟", True),
+        ("模拟-ABC", False),
+        ("模拟-WU", False),
+        ("模拟--U", False),
+        ("模拟－U", False),
+        ("模拟-U\n", False),
+        ("模拟-U<script>", False),
+        ("模-拟-U", False),
+        ("模拟-U\x00", False),
+        ("模拟-U;DROP", False),
+        ("U", False),
+    ],
+)
+def test_field_official_name_suffix(name, valid):
+    assert valid_name(name) is valid
+
+
+def historical_dump(data, days, *, bad_day=None, volume=131408651.0):
+    values = ",".join(
+        f"({midnight(day) + (3600000 if day == bad_day else 0)})" for day in days
+    )
+    return parquet(
+        data,
+        f"""select '000001.SZ' thscode, '000001' ticker, 'CNY' currency,
+        '1d' as "interval", 'none' adjusted, date_ms::bigint date_ms,
+        99.0 open_price,101.0 high_price,98.0 low_price,100.0 close_price,
+        {volume}::double volume, 1000000000.0 turnover from (values {values}) t(date_ms)""",
+    )
+
+
+def historical_days(day, count=25):
+    return [
+        (date.fromisoformat(day) - timedelta(days=i)).isoformat() for i in range(count)
+    ]
+
+
+def historical_index(days):
+    return envelope(
+        dict(
+            item=[
+                dict(date_ms=midnight(day), open_price=99, close_price=100)
+                for day in days
+            ]
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "summer_action", "winter_action", "summer_bar", "volume"]
+)
+def test_field_historical_parquet_full_and_incremental(data, api, cli, fault):
+    api.day = api.stats["trade_date"] = "1991-05-02"
+    days = historical_days(api.day)
+    api.daily = historical_dump(data, [*days, "1991-01-03", "1991-01-02"])
+    api.replies[INDEX] = [historical_index(days)]
+    api.factors = parquet(
+        data,
+        f"""select '000001.SZ' thscode, '000001' ticker,
+        ex_date_ms::bigint ex_date_ms, cash dividend_per_share, bonus per_share_bonus,
+        0.0 allotment_ratio, 0.0 allotment_price, 'CNY' currency
+        from (values (673110000000, 0.3, 0.4), ({midnight("1991-01-03")}, 0.0, 0.0))
+        t(ex_date_ms,cash,bonus)""",
+    )
+    assert midnight("1991-05-02") == 673110000000
+    cli("run", "--live-market")
+    published = data.path("market.duckdb")
+    before = published.read_bytes()
+    full = read_market(data)
+    bars = {row["trade_date"]: row for row in full["v_daily_qfq"]}
+    assert bars["1991-05-01"]["close"] == pytest.approx(99.7 / 1.4)
+    assert bars["1991-05-02"]["close"] == 100.0
+    assert bars["1991-01-02"]["volume"] == 131408651
+
+    api.day = api.stats["trade_date"] = "1991-05-03"
+    days = historical_days(api.day)
+    api.replies[INDEX] = [historical_index(days)]
+    api.delta = historical_dump(
+        data,
+        days[:10],
+        bad_day="1991-05-02" if fault == "summer_bar" else None,
+        volume=131408651.5 if fault == "volume" else 131408651.0,
+    )
+    if fault in ("summer_action", "winter_action"):
+        invalid_ms = (
+            673110000000 + 3600000
+            if fault == "summer_action"
+            else midnight("1991-01-03") - 3600000
+        )
+        api.factors = parquet(
+            data,
+            f"""select '000001.SZ' thscode, '000001' ticker,
+            {invalid_ms}::bigint ex_date_ms, 0.3 dividend_per_share, 0.4 per_share_bonus,
+            0.0 allotment_ratio, 0.0 allotment_price, 'CNY' currency""",
+        )
+    cli("run", "--live-market")
+    assert Counter(r.url.path for r in calls(api))[DELTA] == 1
+    if fault:
+        assert published.read_bytes() == before
+        assert "DuckDB 离线读写失败" in rows(Run)[-1].brief
+    else:
+        delta = read_market(data)["v_daily_qfq"]
+        assert (
+            delta[-1]["trade_date"] == "1991-05-03" and delta[-1]["volume"] == 131408651
+        )
+        assert delta[:-1] == full["v_daily_qfq"]
